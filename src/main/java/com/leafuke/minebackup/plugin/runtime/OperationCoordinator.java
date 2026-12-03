@@ -34,7 +34,7 @@ public final class OperationCoordinator {
     }
 
     public synchronized Optional<Operation> adopt(UUID id, Type type, String target) {
-        return begin(id, type, Origin.FOLDER_REWIND, "FolderRewind", target, Phase.SUBMITTED);
+        return begin(id, type, Origin.FOLDER_REWIND, "Backend", target, Phase.SUBMITTED);
     }
 
     public synchronized Optional<Operation> beginRestoreCountdown(
@@ -43,8 +43,14 @@ public final class OperationCoordinator {
             String target,
             int seconds,
             Consumer<UUID> submit) {
+        return beginCountdown(Type.RESTORE, origin, actor, target, seconds, submit);
+    }
+
+    public synchronized Optional<Operation> beginCountdown(
+            Type type, Origin origin, String actor, String target, int seconds, Consumer<UUID> submit) {
         Objects.requireNonNull(submit, "submit");
-        Optional<Operation> created = begin(UUID.randomUUID(), Type.RESTORE, origin, actor, target,
+        if (type != Type.RESTORE && type != Type.CHECKOUT) throw new IllegalArgumentException("Not a world change");
+        Optional<Operation> created = begin(UUID.randomUUID(), type, origin, actor, target,
                 Phase.COUNTDOWN);
         if (created.isEmpty()) {
             return Optional.empty();
@@ -82,7 +88,7 @@ public final class OperationCoordinator {
         Consumer<UUID> submit;
         UUID id;
         synchronized (this) {
-            if (active == null || active.type() != Type.RESTORE || active.phase() != Phase.COUNTDOWN) {
+            if (active == null || active.phase() != Phase.COUNTDOWN) {
                 return false;
             }
             cancelCountdownLocked();
@@ -97,7 +103,7 @@ public final class OperationCoordinator {
     }
 
     public synchronized boolean cancelPendingRestore() {
-        if (active == null || active.type() != Type.RESTORE || active.phase() != Phase.COUNTDOWN) {
+        if (active == null || active.phase() != Phase.COUNTDOWN) {
             return false;
         }
         Operation cancelled = active;
@@ -174,7 +180,10 @@ public final class OperationCoordinator {
         SAVE,
         CURRENT_BACKUP,
         TARGET_BACKUP,
-        RESTORE
+        RESTORE,
+        CHECKOUT,
+        CLOUD_UPLOAD,
+        CLOUD_HISTORY
     }
 
     public enum Origin {
@@ -195,6 +204,7 @@ public final class OperationCoordinator {
     public enum Outcome {
         SUCCESS,
         NO_CHANGES,
+        COPIED,
         FAILED,
         CANCELLED,
         HANDOFF_ACCEPTED,

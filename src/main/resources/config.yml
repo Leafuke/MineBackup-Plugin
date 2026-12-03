@@ -1,8 +1,10 @@
-# MineBackupPlugin 3 configuration
+# MineBackupPlugin 4 configuration
 config-version: 2
 
 general:
   debug: false
+  # Announce server backup activity and reminders to online players.
+  broadcast-operations: true
 
 localization:
   # zh_cn or en_us. Console and non-player messages use this language.
@@ -28,6 +30,8 @@ dedicated-restore:
 auto-backup:
   # 0 disables automatic current-world backups.
   interval-minutes: 0
+  # BACKUP runs on the fixed project. REMIND sends a reminder without submitting a backup.
+  mode: BACKUP
 
 logging:
   enabled: true

@@ -27,12 +27,12 @@ public record PluginConfig(
         Objects.requireNonNull(logging, "logging");
     }
 
-    public PluginConfig withAutoBackupInterval(int minutes) {
+    public PluginConfig withAutoBackup(AutoBackup schedule) {
         return new PluginConfig(version, general, localization, backup, restore, dedicatedRestore,
-                new AutoBackup(minutes), logging);
+                schedule, logging);
     }
 
-    public record General(boolean debug) {
+    public record General(boolean debug, boolean broadcastOperations) {
     }
 
     public record Localization(String defaultLanguage, boolean followPlayerLocale) {
@@ -85,8 +85,11 @@ public record PluginConfig(
         }
     }
 
-    public record AutoBackup(int intervalMinutes) {
+    public enum AutoMode { BACKUP, REMIND }
+
+    public record AutoBackup(int intervalMinutes, AutoMode mode) {
         public AutoBackup {
+            Objects.requireNonNull(mode, "mode");
             requireRange(intervalMinutes, 0, MAX_AUTO_BACKUP_INTERVAL_MINUTES,
                     "auto-backup.interval-minutes");
         }

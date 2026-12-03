@@ -24,6 +24,7 @@ public final class AuditLog implements AutoCloseable {
     private final Logger console;
     private final Logger fileLogger = Logger.getLogger("MineBackup-Audit-" + UUID.randomUUID());
     private FileHandler handler;
+    private boolean closed;
 
     public AuditLog(Path dataDirectory, Logger console, PluginConfig.Logging config) throws IOException {
         this.directory = dataDirectory.resolve("logs");
@@ -33,21 +34,24 @@ public final class AuditLog implements AutoCloseable {
     }
 
     public synchronized void reconfigure(PluginConfig.Logging config) throws IOException {
-        closeHandler();
+        if (closed) throw new IOException("Audit log is closed");
         if (!config.enabled()) {
+            closeHandler();
             return;
         }
         Files.createDirectories(directory);
-        handler = new FileHandler(directory.resolve("operations-%g.log").toString(),
+        FileHandler next = new FileHandler(directory.resolve("operations-%g.log").toString(),
                 Math.multiplyExact(config.maxSizeMib(), 1024 * 1024), config.retainedFiles(), true);
-        handler.setEncoding("UTF-8");
-        handler.setFormatter(new Formatter() {
+        next.setEncoding("UTF-8");
+        next.setFormatter(new Formatter() {
             @Override
             public String format(LogRecord record) {
                 return "[" + TIME.format(Instant.ofEpochMilli(record.getMillis())) + "] ["
                         + record.getLevel().getName() + "] " + record.getMessage() + System.lineSeparator();
             }
         });
+        closeHandler();
+        handler = next;
         fileLogger.addHandler(handler);
     }
 
@@ -69,6 +73,7 @@ public final class AuditLog implements AutoCloseable {
 
     @Override
     public synchronized void close() {
+        closed = true;
         closeHandler();
     }
 

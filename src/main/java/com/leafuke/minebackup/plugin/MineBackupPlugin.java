@@ -22,7 +22,7 @@ public final class MineBackupPlugin extends JavaPlugin {
             command.setExecutor(executor);
             command.setTabCompleter(executor);
             runtime.start();
-            getLogger().info("MineBackupPlugin " + getDescription().getVersion() + " enabled with KnotLink v2");
+            getLogger().info("MineBackupPlugin " + getDescription().getVersion() + " enabled with interop v3");
         } catch (Exception exception) {
             getLogger().log(Level.SEVERE, "MineBackupPlugin could not be enabled safely", exception);
             getServer().getPluginManager().disablePlugin(this);

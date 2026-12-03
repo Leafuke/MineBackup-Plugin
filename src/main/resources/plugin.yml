@@ -2,16 +2,78 @@ name: MineBackupPlugin
 version: '${version}'
 main: com.leafuke.minebackup.plugin.MineBackupPlugin
 api-version: '1.21'
-description: Safe FolderRewind integration for Spigot and Paper servers
+description: MineBackup and FolderRewind integration for Spigot and Paper servers
 author: Leafuke
 
 commands:
   mb:
     description: MineBackup administration command
     usage: /mb help
-    permission: minebackup.command
 
 permissions:
   minebackup.command:
-    description: Allows all MineBackup operations
+    description: Grants the MineBackupPlugin 3.x commands for compatibility
+    default: op
+  minebackup.command.status:
+    description: View MineBackup and FolderRewind status
+    default: op
+  minebackup.command.status.fix:
+    description: Choose the fixed backup target for this server
+    default: op
+  minebackup.command.save:
+    description: Save all loaded worlds and players
+    default: op
+  minebackup.command.backup:
+    description: Back up the current server target
+    default: op
+  minebackup.command.restore:
+    description: Request a restore of the current server target
+    default: op
+  minebackup.command.restore.confirm:
+    description: Confirm a pending restore countdown
+    default: op
+  minebackup.command.restore.cancel:
+    description: Cancel a pending restore countdown
+    default: op
+  minebackup.command.list.configs:
+    description: List backup configurations on the linked backend
+    default: op
+  minebackup.command.list.folders:
+    description: List targets in a backup configuration
+    default: op
+  minebackup.command.list.backups:
+    description: Read the backup catalog of a specified target
+    default: op
+  minebackup.command.list.current:
+    description: Browse current and historical branch backup catalogs
+    default: op
+  minebackup.command.target.backup:
+    description: Back up an explicitly selected target
+    default: op
+  minebackup.command.checkout:
+    description: Preview and confirm a branch switch
+    default: op
+  minebackup.command.cloud.upload:
+    description: Upload an existing backup to cloud storage
+    default: op
+  minebackup.command.cloud.sync-history:
+    description: Import the cloud backup history
+    default: op
+  minebackup.command.cloud.status:
+    description: Observe a cloud operation for the current target
+    default: op
+  minebackup.command.auto.start:
+    description: Enable automatic backups
+    default: op
+  minebackup.command.auto.remind:
+    description: Enable periodic backup reminders
+    default: op
+  minebackup.command.auto.stop:
+    description: Stop automatic backups or reminders
+    default: op
+  minebackup.command.auto.status:
+    description: View the automatic backup or reminder schedule
+    default: op
+  minebackup.command.reload:
+    description: Reload MineBackupPlugin configuration
     default: op

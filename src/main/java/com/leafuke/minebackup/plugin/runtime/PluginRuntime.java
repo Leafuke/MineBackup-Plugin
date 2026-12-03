@@ -1,760 +1,141 @@
 package com.leafuke.minebackup.plugin.runtime;
 
-import com.leafuke.minebackup.plugin.command.SuggestionCache;
+import com.google.gson.JsonObject;
+import com.leafuke.minebackup.plugin.command.CommandAccess;
+import org.bukkit.scheduler.BukkitTask;
 import com.leafuke.minebackup.plugin.config.ConfigStore;
 import com.leafuke.minebackup.plugin.config.PluginConfig;
 import com.leafuke.minebackup.plugin.dedicated.DedicatedRestoreManager;
-import com.leafuke.minebackup.plugin.dedicated.DedicatedRestoreSession;
-import com.leafuke.minebackup.plugin.knotlink.KnotLinkClient;
-import com.leafuke.minebackup.plugin.knotlink.protocol.KnotLinkRequest;
-import com.leafuke.minebackup.plugin.knotlink.protocol.KnotLinkResponse;
+import com.leafuke.minebackup.plugin.interop.InteropClient;
+import com.leafuke.minebackup.plugin.interop.InteropClient.Binding;
+import com.leafuke.minebackup.plugin.interop.InteropSnapshot;
+import com.leafuke.minebackup.plugin.interop.InteropSnapshot.Ack;
 import com.leafuke.minebackup.plugin.logging.AuditLog;
 import com.leafuke.minebackup.plugin.message.MessageService;
 import com.leafuke.minebackup.plugin.platform.BukkitWorldAccess;
+import com.leafuke.minebackup.plugin.runtime.OperationCoordinator.Operation;
+import com.leafuke.minebackup.plugin.runtime.OperationCoordinator.Origin;
+import com.leafuke.minebackup.plugin.runtime.OperationCoordinator.Outcome;
+import com.leafuke.minebackup.plugin.runtime.OperationCoordinator.Phase;
+import com.leafuke.minebackup.plugin.runtime.OperationCoordinator.Type;
+import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Optional;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.logging.Level;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
-public final class PluginRuntime implements AutoCloseable {
-    private static final String MINIMUM_MAIN_VERSION = "1.16.0";
-    private static final long HANDSHAKE_TTL_NANOS = Duration.ofSeconds(5).toNanos();
+import static com.leafuke.minebackup.plugin.interop.InteropWire.object;
+import static com.leafuke.minebackup.plugin.interop.InteropWire.string;
 
+public final class PluginRuntime implements Listener, InteropClient.Listener, AutoCloseable {
     private final JavaPlugin plugin;
+    private final Path cwd = Path.of("").toAbsolutePath().normalize();
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2,
-            task -> daemon(task, "minebackup-scheduler"));
-    private final ExecutorService ioExecutor = Executors.newFixedThreadPool(2,
-            task -> daemon(task, "minebackup-io"));
-    private final ConfigStore configStore;
+            task -> daemon(task, "minebackup-timer"));
+    private final ExecutorService io = Executors.newFixedThreadPool(2, task -> daemon(task, "minebackup-io"));
+    private final ConfigStore store;
+    private final AuditLog audit;
     private final MessageService messages;
     private final BukkitWorldAccess platform;
-    private final OperationCoordinator operations;
-    private final WorldSaveController worldSave;
-    private final KnotLinkClient knotLink;
-    private final DedicatedRestoreManager dedicatedRestore;
-    private final AutoBackupScheduler autoBackup;
-    private final SuggestionCache suggestions = new SuggestionCache();
-    private final Map<UUID, CompletableFuture<Void>> completions = new ConcurrentHashMap<>();
-    private final Object handshakeLock = new Object();
-    private final Object restoreAnnouncementLock = new Object();
-    private final List<ScheduledFuture<?>> restoreAnnouncements = new ArrayList<>();
-
+    private final WorldSaveController saves;
+    private final OperationCoordinator operations = new OperationCoordinator(scheduler);
+    private final DedicatedRestoreManager dedicated;
+    private final AutoBackupScheduler auto;
+    private final InteropClient link;
+    private final ExecutorService configIO = Executors.newSingleThreadExecutor(task -> daemon(task, "minebackup-config"));
+    private final Set<CompletableFuture<?>> gameCallbacks = ConcurrentHashMap.newKeySet();
+    private BukkitTask worldRetry;
+    private String rootProblem = "";
     private volatile PluginConfig config;
-    private volatile AuditLog audit;
-    private volatile PendingHandshake pendingHandshake;
-    private volatile String mainVersion = "unknown";
+    private volatile Request active;
+    private volatile boolean closed;
+    private volatile boolean stopping;
+    private DedicatedRestoreManager.InteropHandoff prepared;
+
+    // Request ownership stays on the Bukkit thread. Workers only inspect identity and liveness.
+    private static final class Request {
+        final Operation op;
+        final Binding binding;
+        final String kind;
+        final JsonObject options;
+        final CommandSender sender;
+        final CommandAccess permission;
+        final PluginConfig config;
+        final List<Path> roots;
+        final CompletableFuture<Void> finished = new CompletableFuture<>();
+        UUID frozenStep;
+        boolean submitted;
+
+        Request(Operation op, Binding binding, String kind, JsonObject options, CommandSender sender,
+                CommandAccess permission, PluginConfig config, List<Path> roots) {
+            this.op = op;
+            this.binding = binding;
+            this.kind = kind;
+            this.options = options.deepCopy();
+            this.sender = sender;
+            this.permission = permission;
+            this.config = config;
+            this.roots = List.copyOf(roots);
+        }
+
+        boolean cloud() { return kind.equals("cloudUpload") || kind.equals("cloudHistoryPull"); }
+    }
 
     public PluginRuntime(JavaPlugin plugin) throws IOException {
         this.plugin = plugin;
-        configStore = new ConfigStore(plugin.getDataFolder().toPath(), plugin.getLogger());
-        config = configStore.load();
+        Path data = plugin.getDataFolder().toPath();
+        store = new ConfigStore(data, plugin.getLogger());
+        config = store.load();
         messages = new MessageService(plugin, config.localization());
         platform = new BukkitWorldAccess(plugin);
-        operations = new OperationCoordinator(scheduler);
-        worldSave = new WorldSaveController(platform, scheduler,
-                Duration.ofSeconds(config.backup().freezeTimeoutSeconds()));
-        knotLink = new KnotLinkClient(plugin.getLogger());
-        dedicatedRestore = new DedicatedRestoreManager(
-                plugin.getDataFolder().toPath().resolve("restart"), ioExecutor, plugin.getLogger());
-        audit = new AuditLog(plugin.getDataFolder().toPath(), plugin.getLogger(), config.logging());
-        autoBackup = new AutoBackupScheduler(scheduler,
-                () -> beginCurrentBackup(null, "[auto]", OperationCoordinator.Origin.AUTO));
+        saves = new WorldSaveController(platform, scheduler, Duration.ofSeconds(config.backup().freezeTimeoutSeconds()));
+        dedicated = new DedicatedRestoreManager(data.resolve("restart"), io, plugin.getLogger());
+        audit = new AuditLog(data, plugin.getLogger(), config.logging());
+        auto = new AutoBackupScheduler(scheduler, generation ->
+                main(() -> scheduledBackup(generation)).thenCompose(future -> future));
+        link = new InteropClient(data.resolve("interop-v3"), this);
+        link.checkOperationBusy(operations::isBusy);
     }
 
     public void start() {
-        dedicatedRestore.loadLastResult();
-        knotLink.startSubscriber(this::handleSignal);
-        if (config.autoBackup().enabled()) {
-            autoBackup.start(config.autoBackup().intervalMinutes());
-        }
-        refreshCurrentBackups();
+        dedicated.loadLastResult();
+        Bukkit.getPluginManager().registerEvents(this, plugin);
+        refreshWorld();
+        worldRetry = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
+            if (link.world() == null) refreshWorld();
+        }, 100L, 100L);
+        applySchedule(config.autoBackup());
     }
 
+    public InteropClient link() { return link; }
     public MessageService messages() { return messages; }
-    public SuggestionCache suggestions() { return suggestions; }
     public PluginConfig config() { return config; }
 
-    public void save(CommandSender sender) {
-        Optional<OperationCoordinator.Operation> started = operations.begin(
-                OperationCoordinator.Type.SAVE, origin(sender), sender.getName(), "all-loaded-worlds");
-        if (started.isEmpty()) {
-            messages.send(sender, "busy");
-            return;
-        }
-        OperationCoordinator.Operation operation = started.orElseThrow();
-        audit.operation(operation, "started", "local save");
-        messages.send(sender, "save_started");
-        worldSave.saveOnly().whenComplete((paths, error) -> platform.executeMain(() -> {
-            if (error == null) {
-                finish(operation, OperationCoordinator.Outcome.SUCCESS, "saved " + paths.size() + " worlds");
-                messages.send(sender, "save_success", paths.size());
-            } else {
-                finish(operation, OperationCoordinator.Outcome.FAILED, message(error));
-                messages.send(sender, "save_failed", message(error));
-            }
-        }));
-    }
-
-    public void backupCurrent(CommandSender sender, String comment) {
-        CompletableFuture<Void> completion = beginCurrentBackup(sender, comment, origin(sender));
-        if (completion == null) {
-            messages.send(sender, "busy");
-        }
-    }
-
-    private CompletableFuture<Void> beginCurrentBackup(
-            CommandSender sender,
-            String comment,
-            OperationCoordinator.Origin origin) {
-        Optional<OperationCoordinator.Operation> started = operations.begin(
-                OperationCoordinator.Type.CURRENT_BACKUP, origin,
-                sender == null ? "scheduler" : sender.getName(), "current-world");
-        if (started.isEmpty()) {
-            return sender == null ? CompletableFuture.completedFuture(null) : null;
-        }
-        OperationCoordinator.Operation operation = started.orElseThrow();
-        CompletableFuture<Void> completion = register(operation);
-        audit.operation(operation, "started", "current world backup");
-        if (sender != null) {
-            messages.send(sender, "backup_submitted", operation.id());
-        } else {
-            broadcast("auto_backup_submitted");
-        }
-        KnotLinkRequest request = KnotLinkRequest.command("BACKUP").conversation(operation.id())
-                .field("current_save", true);
-        if (comment != null && !comment.isBlank()) {
-            request.field("comment", comment);
-        }
-        submitMutation(operation, request);
-        armTimeout(operation, config.backup().freezeTimeoutSeconds());
-        return completion;
-    }
-
-    public void targetBackup(CommandSender sender, String configId, String folder, String comment) {
-        Optional<OperationCoordinator.Operation> started = operations.begin(
-                OperationCoordinator.Type.TARGET_BACKUP, origin(sender), sender.getName(), configId + "/" + folder);
-        if (started.isEmpty()) {
-            messages.send(sender, "busy");
-            return;
-        }
-        OperationCoordinator.Operation operation = started.orElseThrow();
-        register(operation);
-        audit.operation(operation, "started", "target backup");
-        KnotLinkRequest request = KnotLinkRequest.command("BACKUP").conversation(operation.id())
-                .field("config_id", configId).field("folder", folder);
-        if (!comment.isBlank()) {
-            request.field("comment", comment);
-        }
-        messages.send(sender, "backup_submitted", operation.id());
-        submitMutation(operation, request);
-        armTimeout(operation, 300);
-    }
-
-    public void restore(CommandSender sender, String file) {
-        DedicatedRestoreManager.Availability availability = dedicatedRestore.availability(
-                config.dedicatedRestore(), Path.of("").toAbsolutePath());
-        if (!availability.available()) {
-            messages.send(sender, "restore_unavailable", availability.reason());
-            return;
-        }
-        Optional<OperationCoordinator.Operation> started = operations.beginRestoreCountdown(
-                origin(sender), sender.getName(), file.isBlank() ? "latest" : file,
-                config.restore().countdownSeconds(), id -> submitRestore(id, file));
-        if (started.isEmpty()) {
-            messages.send(sender, "busy");
-            return;
-        }
-        OperationCoordinator.Operation operation = started.orElseThrow();
-        register(operation);
-        audit.operation(operation, "countdown", "restore preflight passed");
-        announceRestoreCountdown(operation, file, config.restore().countdownSeconds());
-        if (config.restore().countdownSeconds() == 0) {
-            operations.confirmRestore();
-        }
-    }
-
-    public void confirmRestore(CommandSender sender) {
-        if (operations.confirmRestore()) {
-            messages.send(sender, "restore_confirmed");
-        } else {
-            messages.send(sender, "no_pending_restore");
-        }
-    }
-
-    public void cancelRestore(CommandSender sender) {
-        if (operations.cancelPendingRestore()) {
-            clearRestoreAnnouncements();
-            OperationCoordinator.OperationResult result = operations.lastResult().orElseThrow();
-            completeWaiter(result.operation().id());
-            audit.operation(result.operation(), "cancelled", result.detail());
-            broadcast("restore_cancelled");
-        } else {
-            messages.send(sender, "no_pending_restore");
-        }
-    }
-
-    private void submitRestore(UUID id, String file) {
-        OperationCoordinator.Operation operation = operations.active().filter(value -> value.id().equals(id)).orElse(null);
-        if (operation == null) {
-            return;
-        }
-        clearRestoreAnnouncements();
-        broadcast("restore_submitted");
-        audit.operation(operation, "submitted", "restore submitted to FolderRewind");
-        KnotLinkRequest request = KnotLinkRequest.command("RESTORE").conversation(id)
-                .field("current_save", true);
-        if (!file.isBlank()) {
-            request.field("file", file);
-        }
-        submitMutation(operation, request);
-        armTimeout(operation, config.dedicatedRestore().operationTimeoutSeconds());
-    }
-
-    private void submitMutation(OperationCoordinator.Operation operation, KnotLinkRequest request) {
-        knotLink.query(request).whenComplete((response, error) -> {
-            if (error != null || !response.isOk()) {
-                String detail = error == null ? response.displayMessage() : message(error);
-                failOperation(operation, detail);
-            } else {
-                operations.transition(operation.id(), OperationCoordinator.Phase.WAITING_BACKEND);
-            }
-        });
-    }
-
-    public void listConfigs(CommandSender sender) {
-        queryList(sender, "catalog_configs", "list_configs_title", new Object[0],
-                KnotLinkRequest.command("LIST_CONFIGS").conversation(), values -> {
-            List<String> ids = values.stream().map(value -> value.split(",", 2)[0].trim()).toList();
-            suggestions.put("configs", ids);
-        });
-    }
-
-    public void listFolders(CommandSender sender, String configId) {
-        queryList(sender, "catalog_folders", "list_folders_title", new Object[]{configId},
-                KnotLinkRequest.command("LIST_FOLDERS").conversation()
-                .field("config_id", configId),
-                values -> suggestions.put("folders:" + configId, values));
-    }
-
-    public void listBackups(CommandSender sender, String configId, String folder) {
-        queryList(sender, "catalog_backups", "list_backups_title", new Object[]{configId, folder},
-                KnotLinkRequest.command("LIST_BACKUPS").conversation()
-                .field("config_id", configId).field("folder", folder),
-                values -> suggestions.put("backups:" + configId + ":" + folder, values));
-    }
-
-    private void refreshCurrentBackups() {
-        knotLink.query(KnotLinkRequest.command("LIST_BACKUPS").conversation().field("current_save", true))
-                .thenAccept(response -> {
-                    if (response.isOk()) {
-                        suggestions.put("backups:current", splitList(response.data()));
-                    }
-                }).exceptionally(error -> null);
-    }
-
-    private void queryList(
-            CommandSender sender,
-            String catalogKey,
-            String titleKey,
-            Object[] titleArguments,
-            KnotLinkRequest request,
-            java.util.function.Consumer<List<String>> cache) {
-        messages.send(sender, "query_started", messages.text(sender, catalogKey));
-        knotLink.query(request).whenComplete((response, error) -> platform.executeMain(() -> {
-            if (error != null || !response.isOk()) {
-                messages.send(sender, "request_failed",
-                        error == null ? response.displayMessage() : message(error));
-                return;
-            }
-            List<String> values = splitList(response.data());
-            cache.accept(values);
-            if (values.isEmpty()) {
-                messages.send(sender, "list_empty");
-            } else {
-                messages.send(sender, titleKey, titleArguments);
-                values.forEach(value -> messages.send(sender, "list_entry", value));
-            }
-        }));
-    }
-
-    public void startAutoBackup(CommandSender sender, int minutes) {
-        CompletableFuture.runAsync(() -> {
-            try {
-                config = configStore.setAutoBackupInterval(minutes);
-                autoBackup.start(minutes);
-                platform.executeMain(() -> messages.send(sender, "auto_started", minutes));
-            } catch (Exception exception) {
-                platform.executeMain(() -> messages.send(sender, "request_failed", message(exception)));
-            }
-        }, ioExecutor);
-    }
-
-    public void stopAutoBackup(CommandSender sender) {
-        CompletableFuture.runAsync(() -> {
-            try {
-                config = configStore.setAutoBackupInterval(0);
-                autoBackup.stop();
-                platform.executeMain(() -> messages.send(sender, "auto_stopped"));
-            } catch (Exception exception) {
-                platform.executeMain(() -> messages.send(sender, "request_failed", message(exception)));
-            }
-        }, ioExecutor);
-    }
-
-    public void reload(CommandSender sender) {
-        CompletableFuture.runAsync(() -> {
-            try {
-                PluginConfig loaded = configStore.load();
-                audit.reconfigure(loaded.logging());
-                messages.configure(loaded.localization());
-                config = loaded;
-                worldSave.setFreezeTimeout(Duration.ofSeconds(loaded.backup().freezeTimeoutSeconds()));
-                suggestions.clear();
-                if (loaded.autoBackup().enabled()) {
-                    autoBackup.start(loaded.autoBackup().intervalMinutes());
-                } else {
-                    autoBackup.stop();
-                }
-                refreshCurrentBackups();
-                platform.executeMain(() -> messages.send(sender, "reload_success"));
-            } catch (Exception exception) {
-                plugin.getLogger().log(Level.SEVERE, "Failed to reload MineBackup configuration", exception);
-                platform.executeMain(() -> messages.send(sender, "request_failed", message(exception)));
-            }
-        }, ioExecutor);
-    }
-
-    public List<String> status(CommandSender sender) {
-        List<String> lines = new ArrayList<>();
-        KnotLinkClient.Status link = knotLink.status();
-        lines.add(messages.text(sender, "status_title"));
-        lines.add(messages.text(sender, "status_version", version()));
-        lines.add(messages.text(sender, "status_knotlink", messages.text(sender,
-                link.connected() ? "state_connected" : "state_reconnecting")));
-        lines.add(messages.text(sender, "status_main", "unknown".equals(mainVersion)
-                ? messages.text(sender, "state_unknown") : mainVersion));
-        lines.add(messages.text(sender, "status_operation", operations.active()
-                .map(value -> messages.text(sender, "status_operation_active",
-                        messages.text(sender, operationKey(value.type())),
-                        messages.text(sender, phaseKey(value.phase())), value.id()))
-                .orElseGet(() -> messages.text(sender, "state_idle"))));
-        lines.add(messages.text(sender, "status_autosave", messages.text(sender,
-                worldSave.status().frozen() ? "state_frozen" : "state_normal")));
-        AutoBackupScheduler.Status auto = autoBackup.status();
-        lines.add(messages.text(sender, "status_auto", auto.enabled()
-                ? messages.text(sender, "status_auto_enabled", auto.intervalMinutes(),
-                        auto.nextRun().map(Instant::toString).orElse("?"))
-                : messages.text(sender, "state_disabled")));
-        Optional<DedicatedRestoreSession> last = dedicatedRestore.lastResult();
-        lines.add(messages.text(sender, "status_sidecar", last
-                .map(value -> value.state() + (value.detail().isBlank() ? "" : ": " + value.detail()))
-                .orElseGet(() -> messages.text(sender, "state_none"))));
-        return List.copyOf(lines);
-    }
-
-    private void handleSignal(Map<String, String> fields) {
-        String event = fields.get("event");
-        if (event == null) {
-            return;
-        }
-        switch (event) {
-            case "handshake" -> handleHandshake(fields);
-            case "pre_hot_backup" -> handlePreHotBackup(fields);
-            case "pre_hot_restore" -> handlePreHotRestore(fields);
-            case "backup_success" -> completeBackup(fields, OperationCoordinator.Outcome.SUCCESS,
-                    fields.getOrDefault("file", "backup created"));
-            case "backup_failed" -> completeBackup(fields, OperationCoordinator.Outcome.FAILED,
-                    first(fields, "error", "message"));
-            case "command_completed" -> {
-                if ("BACKUP".equalsIgnoreCase(fields.get("command"))) {
-                    completeBackup(fields, "no_changes".equalsIgnoreCase(fields.get("result"))
-                            ? OperationCoordinator.Outcome.NO_CHANGES : OperationCoordinator.Outcome.SUCCESS,
-                            first(fields, "file", "result"));
-                }
-            }
-            case "command_failed" -> handleCommandFailed(fields);
-            case "restore_cancelled" -> completeRestoreFailure(fields, first(fields, "reason", "message"));
-            case "restore_finished" -> {
-                if (!"success".equalsIgnoreCase(fields.get("status"))) {
-                    completeRestoreFailure(fields, first(fields, "reason", "error"));
-                }
-            }
-            default -> {
-            }
-        }
-    }
-
-    private void handleHandshake(Map<String, String> fields) {
-        // 握手只保留 5 秒且绑定 operation/world；旧信号或其他会话不能推进当前操作。
-        String action = fields.get("action");
-        String world = fields.get("world");
-        String backendVersion = fields.get("version");
-        String minimumPlugin = fields.get("min_mod_version");
-        if (action == null || world == null || world.isBlank() || backendVersion == null
-                || minimumPlugin == null || !(action.equalsIgnoreCase("backup") || action.equalsIgnoreCase("restore"))) {
-            plugin.getLogger().warning("Rejected incomplete KnotLink handshake");
-            return;
-        }
-        if (!VersionNumber.isAtLeast(backendVersion, MINIMUM_MAIN_VERSION)
-                || !VersionNumber.isAtLeast(version(), minimumPlugin)) {
-            plugin.getLogger().warning("Rejected incompatible FolderRewind handshake");
-            return;
-        }
-        boolean restore = action.equalsIgnoreCase("restore");
-        if (restore && !dedicatedRestore.availability(
-                config.dedicatedRestore(), Path.of("").toAbsolutePath()).available()) {
-            plugin.getLogger().warning("Rejected restore handshake because Sidecar preflight failed");
-            return;
-        }
-
-        OperationCoordinator.Operation active = operations.active().orElse(null);
-        if (active == null) {
-            UUID id = uuid(fields.get("request_id"));
-            active = operations.adopt(id,
-                    restore ? OperationCoordinator.Type.RESTORE : OperationCoordinator.Type.CURRENT_BACKUP,
-                    world).orElse(null);
-            if (active != null) {
-                register(active);
-                audit.operation(active, "adopted", "remote FolderRewind operation");
-            }
-        }
-        if (active == null
-                || (restore && active.type() != OperationCoordinator.Type.RESTORE)
-                || (!restore && active.type() != OperationCoordinator.Type.CURRENT_BACKUP)) {
-            plugin.getLogger().warning("Rejected FolderRewind handshake while another operation is active");
-            return;
-        }
-        synchronized (handshakeLock) {
-            if (pendingHandshake != null && pendingHandshake.expiresAtNanos() > System.nanoTime()) {
-                plugin.getLogger().warning("Rejected duplicate KnotLink handshake");
-                return;
-            }
-            pendingHandshake = new PendingHandshake(action.toLowerCase(Locale.ROOT), world,
-                    active.id(), System.nanoTime() + HANDSHAKE_TTL_NANOS);
-        }
-        mainVersion = backendVersion;
-        broadcast("handshake_connected", backendVersion);
-        UUID operationId = active.id();
-        knotLink.query(KnotLinkRequest.command("HANDSHAKE_RESPONSE").conversation()
-                        .field("mod_version", version()))
-                .whenComplete((response, error) -> {
-                    if (error != null || !response.isOk()) {
-                        clearHandshake(operationId);
-                        failOperation(activeOperation(operationId), error == null
-                                ? response.displayMessage() : message(error));
-                    }
-                });
-    }
-
-    private void handlePreHotBackup(Map<String, String> fields) {
-        PendingHandshake handshake = consumeHandshake("backup", fields.get("world"));
-        OperationCoordinator.Operation operation = handshake == null ? null : activeOperation(handshake.operationId());
-        if (operation == null || operation.type() != OperationCoordinator.Type.CURRENT_BACKUP) {
-            plugin.getLogger().warning("Rejected pre_hot_backup without a fresh matching handshake");
-            return;
-        }
-        operations.transition(operation.id(), OperationCoordinator.Phase.SAVING);
-        broadcast("backup_preparing");
-        worldSave.saveAndFreeze(operation.id()).whenComplete((paths, error) -> {
-            if (error != null) {
-                failOperation(operation, message(error));
-                return;
-            }
-            knotLink.query(KnotLinkRequest.command("WORLD_SAVED").conversation(operation.id()))
-                    .whenComplete((response, queryError) -> {
-                        if (queryError != null || !response.isOk()) {
-                            failOperation(operation, queryError == null
-                                    ? response.displayMessage() : message(queryError));
-                        } else {
-                            operations.transition(operation.id(), OperationCoordinator.Phase.WAITING_BACKEND);
-                        }
-                    });
-        });
-    }
-
-    private void handlePreHotRestore(Map<String, String> fields) {
-        PendingHandshake handshake = consumeHandshake("restore", fields.get("world"));
-        OperationCoordinator.Operation operation = handshake == null ? null : activeOperation(handshake.operationId());
-        if (operation == null || operation.type() != OperationCoordinator.Type.RESTORE) {
-            plugin.getLogger().warning("Rejected pre_hot_restore without a fresh matching handshake");
-            return;
-        }
-        operations.transition(operation.id(), OperationCoordinator.Phase.SAVING);
-        broadcast("restore_preparing");
-        worldSave.saveOnly().whenComplete((paths, saveError) -> {
-            if (saveError != null) {
-                failOperation(operation, message(saveError));
-                return;
-            }
-            dedicatedRestore.prepareAsync(config.dedicatedRestore(), Path.of("").toAbsolutePath(), paths,
-                    handshake.world(), operation.id(), operation.origin().name())
-                    .whenComplete((handoff, handoffError) -> {
-                        if (handoffError != null || !handoff.accepted()) {
-                            failOperation(operation, handoffError == null ? handoff.reason() : message(handoffError));
-                            return;
-                        }
-                        operations.transition(operation.id(), OperationCoordinator.Phase.SIDECAR_HANDOFF);
-                        finish(operation, OperationCoordinator.Outcome.HANDOFF_ACCEPTED, "sidecar ready");
-                        broadcast("restore_handoff");
-                        platform.disconnectPlayersAndShutdown(player -> messages.text(player, "restore_kick"));
-                    });
-        });
-    }
-
-    private void completeBackup(
-            Map<String, String> fields,
-            OperationCoordinator.Outcome outcome,
-            String detail) {
-        OperationCoordinator.Operation operation = operations.active().orElse(null);
-        if (operation == null || (operation.type() != OperationCoordinator.Type.CURRENT_BACKUP
-                && operation.type() != OperationCoordinator.Type.TARGET_BACKUP) || !matches(operation, fields)) {
-            return;
-        }
-        resumeAutosave(operation.id());
-        finish(operation, outcome, detail);
-        if (outcome == OperationCoordinator.Outcome.FAILED) {
-            broadcast("backup_failed", detail);
-        } else if (outcome == OperationCoordinator.Outcome.NO_CHANGES) {
-            broadcast("backup_no_changes");
-        } else {
-            broadcast("backup_success", detail);
-        }
-        refreshCurrentBackups();
-    }
-
-    private void handleCommandFailed(Map<String, String> fields) {
-        OperationCoordinator.Operation operation = operations.active().orElse(null);
-        if (operation == null || !matches(operation, fields)) {
-            return;
-        }
-        String command = fields.get("command");
-        if ((operation.type() == OperationCoordinator.Type.RESTORE && "RESTORE".equalsIgnoreCase(command))
-                || ((operation.type() == OperationCoordinator.Type.CURRENT_BACKUP
-                || operation.type() == OperationCoordinator.Type.TARGET_BACKUP)
-                && "BACKUP".equalsIgnoreCase(command))) {
-            failOperation(operation, first(fields, "error", "message"));
-        }
-    }
-
-    private void completeRestoreFailure(Map<String, String> fields, String detail) {
-        OperationCoordinator.Operation operation = operations.active().orElse(null);
-        if (operation != null && operation.type() == OperationCoordinator.Type.RESTORE && matches(operation, fields)) {
-            failOperation(operation, detail);
-        }
-    }
-
-    private void armTimeout(OperationCoordinator.Operation operation, int seconds) {
-        scheduler.schedule(() -> {
-            if (operations.active().filter(value -> value.id().equals(operation.id())).isPresent()) {
-                resumeAutosave(operation.id());
-                finish(operation, OperationCoordinator.Outcome.FAILED, "operation timed out");
-                String outerKey = operation.type() == OperationCoordinator.Type.RESTORE
-                        ? "restore_failed" : "operation_failed";
-                platform.broadcast(receiver -> messages.text(receiver, outerKey,
-                        messages.text(receiver, "operation_timeout")));
-            }
-        }, seconds, TimeUnit.SECONDS);
-    }
-
-    private CompletableFuture<Void> register(OperationCoordinator.Operation operation) {
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        completions.put(operation.id(), future);
-        return future;
-    }
-
-    private void finish(
-            OperationCoordinator.Operation operation,
-            OperationCoordinator.Outcome outcome,
-            String detail) {
-        if (operation != null && operations.complete(operation.id(), outcome, detail)) {
-            if (operation.type() == OperationCoordinator.Type.RESTORE) {
-                clearRestoreAnnouncements();
-            }
-            audit.operation(operation, "finished:" + outcome, detail);
-            completeWaiter(operation.id());
-        }
-    }
-
-    private void failOperation(OperationCoordinator.Operation operation, String detail) {
-        if (operation == null) {
-            return;
-        }
-        resumeAutosave(operation.id());
-        finish(operation, OperationCoordinator.Outcome.FAILED, detail);
-        broadcast(operation.type() == OperationCoordinator.Type.RESTORE
-                ? "restore_failed" : "operation_failed", detail);
-    }
-
-    private void completeWaiter(UUID id) {
-        CompletableFuture<Void> future = completions.remove(id);
-        if (future != null) {
-            future.complete(null);
-        }
-    }
-
-    private OperationCoordinator.Operation activeOperation(UUID id) {
-        return operations.active().filter(value -> value.id().equals(id)).orElse(null);
-    }
-
-    private void announceRestoreCountdown(
-            OperationCoordinator.Operation operation,
-            String file,
-            int seconds) {
-        clearRestoreAnnouncements();
-        if (seconds <= 0) {
-            return;
-        }
-        platform.broadcast(receiver -> messages.text(receiver, "restore_countdown_started", seconds,
-                file.isBlank() ? messages.text(receiver, "state_latest_backup") : file));
-        broadcast("restore_controls");
-        // 长倒计时仅播报关键节点，最后五秒逐秒提示，避免刷屏。
-        for (int remaining : List.of(60, 30, 10, 5, 4, 3, 2, 1)) {
-            int delay = seconds - remaining;
-            if (delay <= 0) {
-                continue;
-            }
-            ScheduledFuture<?> future = scheduler.schedule(() -> {
-                boolean pending = operations.active()
-                        .filter(value -> value.id().equals(operation.id()))
-                        .filter(value -> value.phase() == OperationCoordinator.Phase.COUNTDOWN)
-                        .isPresent();
-                if (pending) {
-                    broadcast("restore_countdown_tick", remaining);
-                }
-            }, delay, TimeUnit.SECONDS);
-            synchronized (restoreAnnouncementLock) {
-                restoreAnnouncements.add(future);
-            }
-        }
-    }
-
-    private void clearRestoreAnnouncements() {
-        synchronized (restoreAnnouncementLock) {
-            restoreAnnouncements.forEach(future -> future.cancel(false));
-            restoreAnnouncements.clear();
-        }
-    }
-
-    private void resumeAutosave(UUID operationId) {
-        platform.executeMain(() -> {
-            if (worldSave.unfreeze(operationId)) {
-                broadcast("autosave_resumed");
-            }
-        });
-    }
-
-    private void broadcast(String key, Object... arguments) {
-        platform.broadcast(receiver -> messages.text(receiver, key, arguments));
-    }
-
-    private static String operationKey(OperationCoordinator.Type type) {
-        return switch (type) {
-            case SAVE -> "operation_save";
-            case CURRENT_BACKUP -> "operation_current_backup";
-            case TARGET_BACKUP -> "operation_target_backup";
-            case RESTORE -> "operation_restore";
-        };
-    }
-
-    private static String phaseKey(OperationCoordinator.Phase phase) {
-        return switch (phase) {
-            case COUNTDOWN -> "phase_countdown";
-            case SUBMITTED -> "phase_submitted";
-            case SAVING -> "phase_saving";
-            case WAITING_BACKEND -> "phase_waiting_backend";
-            case SIDECAR_HANDOFF -> "phase_sidecar_handoff";
-        };
-    }
-
-    private PendingHandshake consumeHandshake(String action, String world) {
-        synchronized (handshakeLock) {
-            // 无论匹配与否都一次性消费，拒绝重放同一 pre_hot_* 信号。
-            PendingHandshake current = pendingHandshake;
-            pendingHandshake = null;
-            if (current == null || System.nanoTime() > current.expiresAtNanos()
-                    || !current.action().equals(action) || !current.world().equals(world)) {
-                return null;
-            }
-            return current;
-        }
-    }
-
-    private void clearHandshake(UUID operationId) {
-        synchronized (handshakeLock) {
-            if (pendingHandshake != null && pendingHandshake.operationId().equals(operationId)) {
-                pendingHandshake = null;
-            }
-        }
-    }
-
-    private static boolean matches(OperationCoordinator.Operation operation, Map<String, String> fields) {
-        String request = fields.get("request_id");
-        return request == null || request.isBlank() || operation.id().toString().equalsIgnoreCase(request);
-    }
-
-    private static UUID uuid(String value) {
-        try {
-            return UUID.fromString(value == null ? "" : value);
-        } catch (IllegalArgumentException exception) {
-            return UUID.randomUUID();
-        }
-    }
-
-    private String version() {
-        return plugin.getDescription().getVersion();
-    }
-
-    private static OperationCoordinator.Origin origin(CommandSender sender) {
-        return sender instanceof Player ? OperationCoordinator.Origin.PLAYER : OperationCoordinator.Origin.CONSOLE;
-    }
-
-    private static List<String> splitList(String data) {
-        if (data == null || data.isBlank()) {
-            return List.of();
-        }
-        List<String> values = new ArrayList<>();
-        for (String value : data.split(";", -1)) {
-            String trimmed = value.trim();
-            if (!trimmed.isEmpty() && !trimmed.contains("\u0000")) {
-                values.add(trimmed);
-            }
-        }
-        return List.copyOf(values);
-    }
-
-    private static String first(Map<String, String> fields, String first, String second) {
-        String value = fields.get(first);
-        if (value == null || value.isBlank()) {
-            value = fields.get(second);
-        }
-        return value == null || value.isBlank() ? "unknown" : value;
-    }
-
-    private static String message(Throwable throwable) {
-        Throwable current = throwable;
-        while (current.getCause() != null && current.getCause() != current) {
-            current = current.getCause();
-        }
-        return current.getMessage() == null ? current.getClass().getSimpleName() : current.getMessage();
-    }
 
     private static Thread daemon(Runnable task, String name) {
         Thread thread = new Thread(task, name);
@@ -762,19 +143,720 @@ public final class PluginRuntime implements AutoCloseable {
         return thread;
     }
 
-    @Override
-    public void close() {
-        clearRestoreAnnouncements();
-        autoBackup.close();
-        worldSave.close();
-        knotLink.close();
-        audit.close();
-        scheduler.shutdownNow();
-        ioExecutor.shutdownNow();
-        completions.values().forEach(future -> future.complete(null));
-        completions.clear();
+    public void onMain(Runnable task) {
+        if (!closed) platform.executeMain(() -> { if (!closed) task.run(); });
     }
 
-    private record PendingHandshake(String action, String world, UUID operationId, long expiresAtNanos) {
+    private <T> CompletableFuture<T> main(Supplier<T> task) {
+        var result = new CompletableFuture<T>();
+        gameCallbacks.add(result);
+        result.whenComplete((ignored, error) -> gameCallbacks.remove(result));
+        if (closed) {
+            result.completeExceptionally(new IllegalStateException("plugin_closed"));
+            return result;
+        }
+        try {
+            platform.executeMainForSave(() -> {
+                try {
+                    if (closed) throw new IllegalStateException("plugin_closed");
+                    result.complete(task.get());
+                } catch (RuntimeException error) {
+                    result.completeExceptionally(error);
+                }
+            });
+        } catch (RuntimeException error) {
+            result.completeExceptionally(error);
+        }
+        return result;
+    }
+
+    private boolean authorized(CommandSender sender, CommandAccess access) {
+        return !closed && !stopping && CommandAccess.isCurrent(sender) && access.allowed(sender);
+    }
+
+    private boolean permitted(CommandSender sender, CommandAccess access) {
+        if (authorized(sender, access)) return true;
+        if (CommandAccess.isCurrent(sender)) messages.send(sender, "no_permission");
+        return false;
+    }
+
+    private void refreshWorld() {
+        if (closed || stopping) return;
+        Path root;
+        try {
+            root = platform.managedWorldRoot();
+            rootProblem = "";
+        } catch (RuntimeException unavailable) {
+            root = null;
+            String detail = reason(unavailable);
+            if (!detail.equals(rootProblem)) plugin.getLogger().warning("Managed world unavailable: " + detail);
+            rootProblem = detail;
+        }
+        if (Objects.equals(root, link.world() == null ? null : link.world().path())) return;
+        if (active != null) finish(active, active.submitted ? Outcome.UNCERTAIN : Outcome.CANCELLED, "world_changed");
+        if (root == null) link.leave(false);
+        else link.enter(root, true);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void loaded(WorldLoadEvent event) { Bukkit.getScheduler().runTask(plugin, this::refreshWorld); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void unloaded(WorldUnloadEvent event) { Bukkit.getScheduler().runTask(plugin, this::refreshWorld); }
+
+    public String coverage(CommandSender sender) {
+        Binding b = link.binding();
+        if (b == null) return messages.text(sender, "scope_unbound");
+        try {
+            Path root = b.world().path();
+            var covered = new ArrayList<String>();
+            var other = new ArrayList<String>();
+            for (Path dir : platform.loadedWorldDirectories()) {
+                (dir.startsWith(root) ? covered : other).add(dir.toString());
+            }
+            return messages.text(sender, b.choice().scope().equals("world") ? "scope_world" : "scope_container",
+                    b.choice().display(), root, String.join(", ", covered),
+                    other.isEmpty() ? messages.text(sender, "state_none") : String.join(", ", other));
+        } catch (RuntimeException unavailable) {
+            return messages.text(sender, "scope_unavailable", reason(unavailable));
+        }
+    }
+
+    public String coverage() { return coverage(Bukkit.getConsoleSender()); }
+
+    private Request begin(Type type, String kind, Binding binding, String target, JsonObject options,
+                          CommandSender sender, CommandAccess access) {
+        Origin origin = sender == null ? Origin.AUTO : sender instanceof Player ? Origin.PLAYER : Origin.CONSOLE;
+        var op = operations.begin(type, origin, sender == null ? "scheduler" : sender.getName(), target);
+        if (op.isEmpty()) {
+            if (sender != null) messages.send(sender, "busy");
+            return null;
+        }
+        return track(op.get(), binding, kind, options, sender, access, List.of());
+    }
+
+    private Request track(Operation op, Binding b, String kind, JsonObject options, CommandSender sender,
+                          CommandAccess access, List<Path> roots) {
+        Request r = new Request(op, b, kind, options, sender, access, config, roots);
+        active = r;
+        saves.setFreezeTimeout(Duration.ofSeconds(r.config.backup().freezeTimeoutSeconds()));
+        audit.operation(op, "begin", kind);
+        return r;
+    }
+
+    public void save(CommandSender sender) {
+        if (!permitted(sender, CommandAccess.SAVE)) return;
+        Request r = begin(Type.SAVE, "save", null, "loaded worlds", object(), sender, CommandAccess.SAVE);
+        if (r == null) return;
+        notice(r, false, "save_started");
+        operations.transition(r.op.id(), Phase.SAVING);
+        saves.saveOnly().whenComplete((roots, error) -> onMain(() -> {
+            if (active != r) return;
+            if (error != null) finish(r, Outcome.FAILED, reason(error));
+            else {
+                notice(r, false, "save_success", roots.size());
+                finish(r, Outcome.SUCCESS, "");
+                if (link.world() == null) refreshWorld();
+            }
+        }));
+    }
+
+    private boolean canRoute(CommandSender sender, Binding b, String capability, boolean requireWorld) {
+        if (b != null && link.binding() == b && b.id() != null
+                && (!requireWorld || b.choice().scope().equals("world"))
+                && b.choice().capabilities().contains(capability)) return true;
+        if (sender != null) messages.send(sender, "route_unavailable", capability, link.status().code());
+        return false;
+    }
+
+    public void backupCurrent(CommandSender sender, String comment) {
+        if (permitted(sender, CommandAccess.BACKUP)) currentBackup(sender, comment);
+    }
+
+    private CompletableFuture<Void> currentBackup(CommandSender sender, String comment) {
+        Binding b = link.binding();
+        if (!canRoute(sender, b, "backup", true)) {
+            if (sender == null) announce(false, "auto_skipped", link.status().code());
+            return CompletableFuture.completedFuture(null);
+        }
+        Request r = begin(Type.CURRENT_BACKUP, "backup", b, b.choice().target(), comment(comment), sender, CommandAccess.BACKUP);
+        if (r == null) return CompletableFuture.completedFuture(null);
+        submit(r);
+        return r.finished;
+    }
+
+    private static JsonObject comment(String value) {
+        return value == null || value.isBlank() ? object() : object("comment", value);
+    }
+
+    public void targetBackup(CommandSender sender, String configId, String folder, String comment) {
+        if (!permitted(sender, CommandAccess.TARGET_BACKUP)) return;
+        Binding b = link.binding();
+        if (!canRoute(sender, b, "backup", false)) return;
+        link.catalog(b, "targets", object("configRef", configId)).whenComplete((rows, error) -> onMain(() -> {
+            if (!authorized(sender, CommandAccess.TARGET_BACKUP) || link.binding() != b) return;
+            if (error != null) { messages.send(sender, "request_failed", reason(error)); return; }
+            String target;
+            try {
+                var byName = new ArrayList<String>();
+                var exact = new ArrayList<String>();
+                for (var item : rows) {
+                    JsonObject row = item.getAsJsonObject();
+                    String ref = string(row, "targetRef");
+                    if (ref.equals(folder)) exact.add(ref);
+                    if (string(row, "label").equals(folder)) byName.add(ref);
+                }
+                List<String> matches = exact.isEmpty() ? byName : exact;
+                if (matches.size() != 1) throw new IOException("target_not_unique");
+                target = matches.getFirst();
+            } catch (IOException | RuntimeException invalid) {
+                messages.send(sender, "request_failed", reason(invalid));
+                return;
+            }
+            var options = comment(comment);
+            options.addProperty("explicitTarget", true);
+            Request r = begin(Type.TARGET_BACKUP, "backup", b, target, options, sender, CommandAccess.TARGET_BACKUP);
+            if (r != null) submit(r);
+        }));
+    }
+
+    public void cloudUpload(CommandSender sender, Binding b, String ref) {
+        if (ref != null && !ref.isBlank()) cloud(sender, b, CommandAccess.CLOUD_UPLOAD, Type.CLOUD_UPLOAD,
+                "cloudUpload", object("backupRef", ref));
+    }
+
+    public void cloudHistory(CommandSender sender, Binding b) {
+        cloud(sender, b, CommandAccess.CLOUD_HISTORY, Type.CLOUD_HISTORY, "cloudHistoryPull", object());
+    }
+
+    private void cloud(CommandSender sender, Binding b, CommandAccess access, Type type, String kind, JsonObject options) {
+        if (!permitted(sender, access) || !canRoute(sender, b, kind, true)) return;
+        Request r = begin(type, kind, b, b.choice().target(), options, sender, access);
+        if (r != null) submit(r);
+    }
+
+    private void submit(Request r) {
+        if (active != r || closed || stopping) return;
+        if (link.binding() != r.binding || (r.sender != null && !authorized(r.sender, r.permission))) {
+            finish(r, Outcome.CANCELLED, "stale_request");
+            return;
+        }
+        r.submitted = true;
+        boundObservation(r);
+        operations.transition(r.op.id(), Phase.WAITING_BACKEND);
+        audit.operation(r.op, "submit", r.binding.endpoint().domain().toString());
+        if (r.cloud()) notice(r, false, "cloud_tracking", r.binding.endpoint().domain(), r.op.id());
+        else notice(r, false, "v3_submitted", r.binding.choice().display(), r.op.id());
+        link.submit(r.binding, r.op.id(), r.kind, r.op.target(), r.options, () -> main(() -> active == r
+                && !stopping && (r.sender == null || authorized(r.sender, r.permission))).get(3, TimeUnit.SECONDS))
+                .whenComplete((receipt, error) -> onMain(() -> {
+            if (active != r || error == null) return;
+            // The interop client retains ambiguous submissions for read-only observation.
+            finish(r, Outcome.FAILED, reason(error));
+        }));
+    }
+
+
+    public void restoreSelected(CommandSender sender, Binding b, String ref, List<Path> previewRoots) {
+        if (ref != null && !ref.isBlank()) beginWorldChange(sender, b, Type.RESTORE, "restore",
+                CommandAccess.RESTORE, object("backupRef", ref), ref, previewRoots);
+    }
+
+    public void checkoutSelected(CommandSender sender, Binding b, JsonObject options, String display, List<Path> previewRoots) {
+        try {
+            com.leafuke.minebackup.plugin.interop.InteropWire.uuid(options, "branchId");
+            com.leafuke.minebackup.plugin.interop.InteropWire.uuid(options, "updateId");
+            string(options, "preview");
+        } catch (IOException | RuntimeException invalid) {
+            messages.send(sender, "request_failed", "invalid_preview");
+            return;
+        }
+        beginWorldChange(sender, b, Type.CHECKOUT, "checkout", CommandAccess.CHECKOUT, options, display, previewRoots);
+    }
+
+    private void beginWorldChange(CommandSender sender, Binding b, Type type, String kind,
+                                  CommandAccess access, JsonObject options, String display, List<Path> previewRoots) {
+        if (!permitted(sender, access) || !canRoute(sender, b, "restoreSidecar", true)
+                || (type == Type.CHECKOUT && !canRoute(sender, b, "branchCheckout", true))) return;
+        PluginConfig current = config;
+        CompletableFuture.supplyAsync(() -> dedicated.availability(current.dedicatedRestore(), cwd), io)
+                .whenComplete((available, error) -> onMain(() -> {
+                    if (!authorized(sender, access) || link.binding() != b) return;
+                    if (error != null || !available.available() || !config.dedicatedRestore().equals(current.dedicatedRestore())) {
+                        messages.send(sender, "restore_unavailable", error != null ? reason(error)
+                                : !available.available() ? available.reason() : "configuration_changed");
+                        return;
+                    }
+                    List<Path> roots;
+                    try { roots = checkedRoots(b); }
+                    catch (RuntimeException invalid) { messages.send(sender, "restore_unavailable", reason(invalid)); return; }
+                    if (!Set.copyOf(roots).equals(Set.copyOf(previewRoots))) {
+                        messages.send(sender, "restore_unavailable", "world_changed");
+                        return;
+                    }
+                    int seconds = current.restore().countdownSeconds();
+                    var op = operations.beginCountdown(type, sender instanceof Player ? Origin.PLAYER : Origin.CONSOLE,
+                            sender.getName(), b.choice().target(), seconds, id -> onMain(() -> submitCountdown(id)));
+                    if (op.isEmpty()) { messages.send(sender, "busy"); return; }
+                    Request r = track(op.get(), b, kind, options, sender, access, roots);
+                    sender.sendMessage(coverage(sender));
+                    messages.send(sender, "selected_change", display);
+                    announce(true, "change_countdown", seconds);
+                    messages.send(sender, "restore_controls");
+                    for (int left : List.of(5, 3, 2, 1)) {
+                        if (seconds > left) scheduler.schedule(() -> onMain(() -> {
+                            if (active == r && !r.submitted && operations.active()
+                                    .filter(value -> value.phase() == Phase.COUNTDOWN).isPresent())
+                                announce(true, "change_tick", left);
+                        }), seconds - left, TimeUnit.SECONDS);
+                    }
+                    if (seconds == 0) operations.confirmRestore();
+                }));
+    }
+
+    public List<Path> coveragePaths(Binding b) {
+        if (b == null || link.binding() != b) return List.of();
+        try { return checkedRoots(b); } catch (RuntimeException unavailable) { return List.of(); }
+    }
+
+    private List<Path> checkedRoots(Binding b) {
+        if (!platform.managedWorldRoot().equals(b.world().path())) throw new IllegalStateException("world_changed");
+        List<Path> loaded = platform.loadedWorldDirectories();
+        if (loaded.isEmpty()) throw new IllegalStateException("world_paths_unavailable");
+        var roots = new java.util.LinkedHashSet<Path>();
+        roots.add(b.world().path());
+        roots.addAll(loaded);
+        return List.copyOf(roots);
+    }
+
+    private boolean sameRoots(Request request) {
+        try { return Set.copyOf(request.roots).equals(Set.copyOf(checkedRoots(request.binding))); }
+        catch (RuntimeException invalid) { return false; }
+    }
+
+    private void submitCountdown(UUID id) {
+        Request r = active;
+        if (r == null || !r.op.id().equals(id)) return;
+        if (!sameRoots(r)) { finish(r, Outcome.CANCELLED, "world_changed"); return; }
+        submit(r);
+    }
+
+    public void confirmRestore(CommandSender sender) {
+        if (!permitted(sender, CommandAccess.RESTORE_CONFIRM)) return;
+        if (active != null && active.op.type() == Type.CHECKOUT && !permitted(sender, CommandAccess.CHECKOUT)) return;
+        if (!operations.confirmRestore()) messages.send(sender, "no_pending_restore");
+    }
+
+    public void cancelRestore(CommandSender sender) {
+        if (!permitted(sender, CommandAccess.RESTORE_CANCEL)) return;
+        Request r = active;
+        if (r != null && r.op.type() == Type.CHECKOUT && !permitted(sender, CommandAccess.CHECKOUT)) return;
+        if (r != null && operations.cancelPendingRestore()) {
+            audit.operation(r.op, "cancelled", sender.getName());
+            active = null;
+            r.finished.complete(null);
+            announce(true, "change_cancelled");
+        } else messages.send(sender, "no_pending_restore");
+    }
+
+    @Override
+    public void snapshot(InteropSnapshot value, Binding visible) {
+        onMain(() -> {
+            Request r = active;
+            if (r == null || !r.op.id().equals(value.operation()) || r.binding != visible
+                    || !r.kind.equals(value.kind()) || !r.op.target().equals(value.target())) return;
+            if ("unresolved".equals(value.state()) || value.recoveryPending()) {
+                finish(r, Outcome.UNCERTAIN, "result_unknown");
+                return;
+            }
+            if (!"finished".equals(value.state()) || value.result() == null || stopping) return;
+            try {
+                var receipt = ServerReceipt.read(value, r.options);
+                if (InteropSnapshot.changesWorld(r.kind) && ("waiting".equals(value.followUp())
+                        || value.followUp() == null && "eligible".equals(value.reopen()))) return;
+                if (r.cloud() && r.sender != null && authorized(r.sender, r.permission))
+                    receipt.describe(messages, r.sender);
+                if (value.result().has("updatedFiles"))
+                    notice(r, false, "copy_file_count", value.result().get("updatedFiles").getAsInt());
+                if (value.result().has("verified") && value.result().get("verified").getAsBoolean())
+                    notice(r, false, "copy_verified");
+                if (value.warnings()) notice(r, false, "v3_warnings", value.operation());
+                finish(r, receipt.outcome(), receipt.detail());
+            } catch (IOException | RuntimeException invalid) {
+                finish(r, Outcome.UNCERTAIN, reason(invalid));
+            }
+        });
+    }
+
+    @Override
+    public void unconfirmed(UUID id, boolean worldChange) {
+        onMain(() -> {
+            if (active != null && active.op.id().equals(id) && !stopping)
+                finish(active, Outcome.UNCERTAIN, "result_unknown");
+        });
+    }
+
+    @Override
+    public void receiptMissing(UUID id, Binding b, String kind, String target) {
+        onMain(() -> {
+            Request r = active;
+            if (r != null && r.op.id().equals(id) && r.binding == b) {
+                audit.operation(r.op, "receipt_missing", b.endpoint().domain().toString());
+                notice(r, false, "receipt_missing", id);
+            }
+        });
+    }
+
+    @Override
+    public CompletionStage<Ack> perform(Binding b, InteropSnapshot snapshot, long deadline, BooleanSupplier live) {
+        return main(() -> performOnMain(b, snapshot, deadline, live)).thenCompose(future -> future);
+    }
+
+    private CompletionStage<Ack> performOnMain(Binding b, InteropSnapshot s, long deadline, BooleanSupplier live) {
+        var action = s.step();
+        if (closed || stopping || !live.getAsBoolean() || System.nanoTime() >= deadline || link.binding() != b
+                || b.id() == null || !action.target().equals(b.choice().target())
+                || !b.world().session().equals(action.session())) return ack("abandoned");
+        Request r = active;
+        if (r == null) {
+            // External restore/backup is admitted by the backend bound to this server session.
+            // A checkout needs the exact preview and confirmation stored by our local command.
+            boolean backup = s.kind().equals("backup") || s.kind().equals("backupAll");
+            boolean restore = s.kind().equals("restore") && action.kind().equals("saveAndExit");
+            if ((!backup && !restore) || !s.target().equals(b.choice().target())
+                    || !canRoute(null, b, restore ? "restoreSidecar" : "backup", true)) return ack("abandoned");
+            List<Path> roots = restore ? checkedRoots(b) : List.of();
+            var adopted = operations.adopt(s.operation(), restore ? Type.RESTORE : Type.CURRENT_BACKUP, s.target());
+            if (adopted.isEmpty()) return ack("abandoned");
+            r = track(adopted.get(), b, s.kind(), object(), null, null, roots);
+            r.submitted = true;
+            boundObservation(r);
+            if (restore) Bukkit.getConsoleSender().sendMessage(coverage(Bukkit.getConsoleSender()));
+        }
+        if (r.binding != b || !r.op.id().equals(s.operation()) || !r.kind.equals(s.kind())
+                || !r.op.target().equals(s.target()) || !r.submitted) return ack("abandoned");
+        Request owner = r;
+        BooleanSupplier current = () -> !closed && !stopping && active == owner && live.getAsBoolean()
+                && link.binding() == b && System.nanoTime() < deadline;
+        switch (action.kind()) {
+            case "saveAndFreeze" -> {
+                if (!s.kind().equals("backup") && !s.kind().equals("backupAll")) return ack("abandoned");
+                if (r.frozenStep != null && !r.frozenStep.equals(action.id())) return ack("abandoned");
+                r.frozenStep = action.id();
+                operations.transition(r.op.id(), Phase.SAVING);
+                notice(r, false, saves.supportsHotSave() ? "hot_preparing" : "hot_unavailable");
+                return saves.prepareHotSave(action.id(), deadline, current).thenApply(result -> Ack.of(result.outcome()));
+            }
+            case "thaw" -> {
+                if (!action.releases().equals(r.frozenStep)) return CompletableFuture.completedFuture(new Ack("thawed", false, null));
+                var result = saves.thaw(action.releases());
+                r.frozenStep = null;
+                operations.transition(r.op.id(), Phase.WAITING_BACKEND);
+                return CompletableFuture.completedFuture(new Ack("thawed", result.continuous(), null));
+            }
+            case "saveAndExit" -> {
+                if (!InteropSnapshot.changesWorld(s.kind()) || !s.target().equals(b.choice().target())
+                        || (s.kind().equals("checkout") && r.op.type() != Type.CHECKOUT)
+                        || !sameRoots(r) || saves.status().frozen()) return ack("failed");
+                return prepareExit(r, s, deadline, current);
+            }
+            default -> { return ack("abandoned"); }
+        }
+    }
+
+    private static CompletableFuture<Ack> ack(String outcome) {
+        return CompletableFuture.completedFuture(Ack.of(outcome));
+    }
+
+    private CompletionStage<Ack> prepareExit(Request r, InteropSnapshot s, long deadline, BooleanSupplier live) {
+        var answer = new CompletableFuture<Ack>();
+        operations.transition(r.op.id(), Phase.SAVING);
+        announce(true, "change_preparing");
+        saves.saveOnly().thenCompose(ignored -> {
+            if (!live.getAsBoolean()) return CompletableFuture.failedFuture(new IllegalStateException("step_expired"));
+            return dedicated.prepareV3Async(r.config.dedicatedRestore(), cwd, r.roots, r.binding, s, deadline, live);
+        }).whenCompleteAsync((handoff, error) -> {
+            if (error != null || handoff == null || !handoff.accepted()) {
+                audit.operation(r.op, "handoff_declined", error != null ? reason(error) : handoff == null ? "no_child" : handoff.reason());
+                answer.complete(Ack.of("failed"));
+                return;
+            }
+            synchronized (this) {
+                if (!live.getAsBoolean() || prepared != null) {
+                    handoff.abort();
+                    answer.complete(Ack.of("abandoned"));
+                    return;
+                }
+                prepared = handoff;
+            }
+            if (!live.getAsBoolean() || !handoff.commit()) {
+                discard(handoff);
+                answer.complete(Ack.of("failed"));
+                return;
+            }
+            main(() -> {
+                if (!live.getAsBoolean() || !sameRoots(r) || !handoff.child().isAlive()) return false;
+                stopping = true;
+                operations.transition(r.op.id(), Phase.SIDECAR_HANDOFF);
+                audit.operation(r.op, "handoff_committed", handoff.id().toString());
+                try {
+                    announce(true, "change_stopping");
+                    link.leave(true);
+                    platform.disconnectPlayersAndShutdown(player -> messages.text(player, "change_kick"));
+                    answer.complete(Ack.sidecarOwned());
+                    return true;
+                } catch (RuntimeException failure) {
+                    stopping = false;
+                    link.leave(false);
+                    finish(r, Outcome.UNCERTAIN, reason(failure));
+                    refreshWorld();
+                    return false;
+                }
+            }).whenCompleteAsync((stopped, failure) -> {
+                if (!Boolean.TRUE.equals(stopped)) {
+                    discard(handoff);
+                    answer.complete(Ack.of("abandoned"));
+                }
+            }, io);
+        }, io);
+        return answer;
+    }
+
+    private synchronized void discard(DedicatedRestoreManager.InteropHandoff handoff) {
+        if (stopping && prepared == handoff) return;
+        if (prepared == handoff) prepared = null;
+        handoff.abort();
+    }
+
+    private void boundObservation(Request r) {
+        var timeout = scheduler.schedule(() -> onMain(() -> {
+            if (active == r && !stopping) finish(r, Outcome.UNCERTAIN, "observation_deadline");
+        }), r.config.dedicatedRestore().operationTimeoutSeconds(), TimeUnit.SECONDS);
+        r.finished.whenComplete((done, error) -> timeout.cancel(false));
+    }
+
+
+    public void observe(CommandSender sender, UUID domain, UUID operation) {
+        if (!permitted(sender, CommandAccess.CLOUD_STATUS)) return;
+        Binding b = link.binding();
+        if (b == null || !b.endpoint().domain().equals(domain)) {
+            messages.send(sender, "minebackup.cloud.unknown", operation);
+            return;
+        }
+        link.observe(domain, operation).whenComplete((s, error) -> onMain(() -> {
+            if (!authorized(sender, CommandAccess.CLOUD_STATUS) || link.binding() != b) return;
+            if (error != null || s == null || !s.operation().equals(operation)
+                    || !s.target().equals(b.choice().target())
+                    || !Set.of("cloudUpload", "cloudHistoryPull").contains(s.kind())
+                    || !authorized(sender, s.kind().equals("cloudUpload") ? CommandAccess.CLOUD_UPLOAD : CommandAccess.CLOUD_HISTORY)) {
+                messages.send(sender, "minebackup.cloud.unknown", operation);
+                return;
+            }
+            try {
+                String status = s.result() == null ? s.state() : string(s.result(), "outcome");
+                messages.send(sender, "minebackup.cloud.completion", b.choice().label(),
+                        messages.text(sender, "minebackup.cloud.outcome." + status));
+                if (s.result() != null) ServerReceipt.read(s, object()).describe(messages, sender);
+            } catch (IOException | RuntimeException invalid) {
+                messages.send(sender, "minebackup.cloud.unknown", operation);
+            }
+        }));
+    }
+
+    public void fixProject(CommandSender sender, String key) { fixProject(sender, key, ""); }
+
+    public void fixProject(CommandSender sender, String key, String scope) {
+        if (!permitted(sender, CommandAccess.STATUS_FIX)) return;
+        var world = link.world();
+        if (world == null || operations.isBusy()) {
+            messages.send(sender, world == null ? "scope_unbound" : "busy");
+            return;
+        }
+        boolean clear = key == null || key.isBlank();
+        link.choose(world, clear ? InteropClient.Selection.ASK : InteropClient.Selection.FIX,
+                        clear ? "" : key, scope, () -> main(() -> authorized(sender, CommandAccess.STATUS_FIX))
+                                .get(3, TimeUnit.SECONDS))
+                .whenComplete((status, error) -> onMain(() -> {
+                    if (!authorized(sender, CommandAccess.STATUS_FIX) || link.world() != world) return;
+
+                    if (error != null) messages.send(sender, "request_failed", reason(error));
+                    else messages.send(sender, "project_status", status.code(), status.detail());
+                }));
+    }
+
+    private void applySchedule(PluginConfig.AutoBackup schedule) {
+        if (schedule.enabled()) auto.start(schedule.intervalMinutes());
+        else auto.stop();
+    }
+
+    private CompletableFuture<Void> scheduledBackup(long generation) {
+        if (closed || stopping || !auto.current(generation)) return CompletableFuture.completedFuture(null);
+        if (config.autoBackup().mode() == PluginConfig.AutoMode.REMIND) {
+            announce(false, "auto_reminder");
+            return CompletableFuture.completedFuture(null);
+        }
+        return currentBackup(null, "");
+    }
+
+    public void startAutoBackup(CommandSender sender, int minutes, boolean remind) {
+        CommandAccess access = remind ? CommandAccess.AUTO_REMIND : CommandAccess.AUTO_START;
+        if (!permitted(sender, access)) return;
+        if (minutes < 1 || minutes > PluginConfig.MAX_AUTO_BACKUP_INTERVAL_MINUTES) {
+            messages.send(sender, "invalid_minutes_range", PluginConfig.MAX_AUTO_BACKUP_INTERVAL_MINUTES);
+            return;
+        }
+        updateConfiguration(sender, access, () -> store.setAutoBackup(minutes,
+                        remind ? PluginConfig.AutoMode.REMIND : PluginConfig.AutoMode.BACKUP),
+                remind ? "auto_remind_started" : "auto_started", minutes);
+    }
+
+    public void stopAutoBackup(CommandSender sender) {
+        if (permitted(sender, CommandAccess.AUTO_STOP))
+            updateConfiguration(sender, CommandAccess.AUTO_STOP, () -> store.setAutoBackupInterval(0), "auto_stopped");
+    }
+
+    public void autoStatus(CommandSender sender) {
+        if (permitted(sender, CommandAccess.AUTO_STATUS)) sender.sendMessage(scheduleStatus(sender));
+    }
+
+    private String scheduleStatus(CommandSender sender) {
+        var status = auto.status();
+        String value = !status.enabled() ? messages.text(sender, "state_disabled")
+                : messages.text(sender, "auto_plan", messages.text(sender, config.autoBackup().mode() == PluginConfig.AutoMode.REMIND
+                        ? "auto_mode_remind" : "auto_mode_backup"), status.intervalMinutes(),
+                        status.nextRun().map(Object::toString).orElseGet(() -> messages.text(sender, "auto_in_progress")));
+        return messages.text(sender, "status_auto", value);
+    }
+
+    public void reload(CommandSender sender) {
+        if (permitted(sender, CommandAccess.RELOAD))
+            updateConfiguration(sender, CommandAccess.RELOAD, store::load, "reload_success");
+    }
+
+    private void updateConfiguration(CommandSender sender, CommandAccess access, Callable<PluginConfig> change,
+                                     String success, Object... arguments) {
+        configIO.execute(() -> {
+            try {
+                if (!main(() -> authorized(sender, access)).get(3, TimeUnit.SECONDS)) return;
+                PluginConfig previous = config;
+                PluginConfig next = change.call();
+                if (!previous.logging().equals(next.logging())) audit.reconfigure(next.logging());
+                main(() -> {
+                    config = next;
+                    messages.configure(next.localization());
+                    if (active == null) saves.setFreezeTimeout(Duration.ofSeconds(next.backup().freezeTimeoutSeconds()));
+                    if (!next.autoBackup().equals(previous.autoBackup())) applySchedule(next.autoBackup());
+                    if (access == CommandAccess.RELOAD) {
+                        refreshWorld();
+                        link.refresh();
+                    }
+                    if (authorized(sender, access)) messages.send(sender, success, arguments);
+                    return true;
+                }).get();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception error) {
+                onMain(() -> {
+                    if (authorized(sender, access)) messages.send(sender, "request_failed", reason(error));
+                });
+            }
+        });
+    }
+
+    public List<String> status(CommandSender sender) {
+        var lines = new ArrayList<String>();
+        lines.add(messages.text(sender, "status_title"));
+        lines.add(messages.text(sender, "status_version", plugin.getDescription().getVersion()));
+        var info = link.status();
+        lines.add(messages.text(sender, "project_status", info.code(), info.detail()));
+        var pinned = link.preference();
+        lines.add(messages.text(sender, "fixed_source", pinned.fixed() ? pinned.pinnedLabel() : messages.text(sender, "state_none")));
+        var operation = operations.active();
+        lines.add(messages.text(sender, "status_operation", operation.map(op ->
+                messages.text(sender, "status_operation_active",
+                        messages.text(sender, "operation_" + op.type().name().toLowerCase(Locale.ROOT)),
+                        messages.text(sender, "phase_" + op.phase().name().toLowerCase(Locale.ROOT)), op.id()))
+                .orElseGet(() -> messages.text(sender, "state_idle"))));
+        operations.lastResult().ifPresent(last -> lines.add(messages.text(sender, "last_operation",
+                last.operation().id(), messages.text(sender, "outcome_" + last.outcome().name().toLowerCase(Locale.ROOT)))));
+        lines.add(messages.text(sender, "status_autosave", messages.text(sender, saves.status().frozen() ? "state_frozen" : "state_normal")));
+        if (!saves.supportsHotSave()) lines.add(messages.text(sender, "hot_unavailable"));
+        if (link.binding() != null) lines.add(coverage(sender));
+        lines.add(scheduleStatus(sender));
+        lines.add(messages.text(sender, "status_sidecar", dedicated.lastResult().map(last ->
+                last.state().name() + " · " + last.requestId()).orElseGet(() -> messages.text(sender, "state_none"))));
+        return List.copyOf(lines);
+    }
+
+    private void finish(Request r, Outcome outcome, String detail) {
+        if (active != r || !operations.complete(r.op.id(), outcome, detail)) return;
+        active = null;
+        if (r.frozenStep != null) saves.unfreeze(r.frozenStep);
+        audit.operation(r.op, outcome.name(), detail);
+        if (!r.kind.equals("save") || outcome != Outcome.SUCCESS)
+            notice(r, false, "v3_result", msgOutcome(outcome), detail.isEmpty() ? r.op.id() : detail);
+        r.finished.complete(null);
+    }
+
+    private record Localized(String key) {}
+    private static Localized msgOutcome(Outcome value) { return new Localized("outcome_" + value.name().toLowerCase(Locale.ROOT)); }
+
+    private String render(CommandSender receiver, String key, Object[] values) {
+        Object[] localized = values.clone();
+        for (int i = 0; i < localized.length; i++) {
+            if (localized[i] instanceof Localized translated) localized[i] = messages.text(receiver, translated.key());
+        }
+        return messages.text(receiver, key, localized);
+    }
+
+    private void notice(Request r, boolean required, String key, Object... args) {
+        // Cloud receipts, explicit targets and checkout selections are operator-private.
+        boolean restricted = r.cloud() || r.op.type() == Type.TARGET_BACKUP || r.op.type() == Type.CHECKOUT;
+        if (required || (!restricted && config.general().broadcastOperations())) {
+            platform.broadcast(sender -> render(sender, key, args));
+        } else if (r.sender != null && authorized(r.sender, r.permission)) {
+            r.sender.sendMessage(render(r.sender, key, args));
+        } else if (r.sender == null) {
+            CommandSender console = Bukkit.getConsoleSender();
+            console.sendMessage(render(console, key, args));
+        }
+    }
+
+    private void announce(boolean required, String key, Object... args) {
+        if (required || config.general().broadcastOperations()) platform.broadcast(sender -> messages.text(sender, key, args));
+        else messages.send(Bukkit.getConsoleSender(), key, args);
+    }
+
+    private static String reason(Throwable error) {
+        while ((error instanceof CompletionException || error instanceof java.util.concurrent.ExecutionException)
+                && error.getCause() != null) error = error.getCause();
+        String value = error.getMessage();
+        return value == null ? error.getClass().getSimpleName() : value.replace('\r',' ').replace('\n',' ');
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        auto.close();
+        if (worldRetry != null) worldRetry.cancel();
+        gameCallbacks.forEach(task -> task.completeExceptionally(new IllegalStateException("plugin_closed")));
+        synchronized (this) {
+            if (prepared != null && !stopping) discard(prepared);
+        }
+        Request r = active;
+        if (r != null) {
+            Outcome outcome = stopping ? Outcome.HANDOFF_ACCEPTED : r.submitted ? Outcome.UNCERTAIN : Outcome.CANCELLED;
+            operations.complete(r.op.id(), outcome, "plugin_disabled");
+            audit.operation(r.op, outcome.name(), "plugin_disabled");
+            r.finished.complete(null);
+            active = null;
+        }
+        saves.close();
+        if (!stopping) link.leave(false);
+        link.close();
+        scheduler.shutdownNow();
+        configIO.shutdownNow();
+        io.shutdown();
+        audit.close();
     }
 }

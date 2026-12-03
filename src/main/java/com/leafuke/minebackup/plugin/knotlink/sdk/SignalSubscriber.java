@@ -18,6 +18,7 @@ public final class SignalSubscriber implements AutoCloseable {
     private final String host;
     private final int port;
     private final int connectTimeoutMillis;
+    private final int maxMessageBytes;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean stopping = new AtomicBoolean();
 
@@ -26,14 +27,20 @@ public final class SignalSubscriber implements AutoCloseable {
     private volatile TcpClient client;
 
     public SignalSubscriber(String appId, String signalId, String host, int port, int connectTimeoutMillis) {
+        this(appId, signalId, host, port, connectTimeoutMillis, TcpClient.DEFAULT_MAX_MESSAGE_BYTES);
+    }
+
+    public SignalSubscriber(
+            String appId, String signalId, String host, int port, int connectTimeoutMillis, int maxMessageBytes) {
         this.appId = requireId(appId, "appId");
         this.signalId = requireId(signalId, "signalId");
         this.host = Objects.requireNonNull(host, "host");
-        if (host.isBlank() || port < 1 || port > 65_535 || connectTimeoutMillis <= 0) {
+        if (host.isBlank() || port < 1 || port > 65_535 || connectTimeoutMillis <= 0 || maxMessageBytes <= 0) {
             throw new IllegalArgumentException("Invalid KnotLink subscriber endpoint");
         }
         this.port = port;
         this.connectTimeoutMillis = connectTimeoutMillis;
+        this.maxMessageBytes = maxMessageBytes;
     }
 
     public void setSignalListener(Consumer<String> listener) {
@@ -53,7 +60,7 @@ public final class SignalSubscriber implements AutoCloseable {
         }
         // 信号通道可能长时间空闲；零读取超时表示无限等待，不能每三分钟误判断连。
         TcpClient candidate = new TcpClient(
-                Duration.ZERO, TcpClient.FrameFormat.MAGIC_V2, TcpClient.DEFAULT_MAX_MESSAGE_BYTES);
+                Duration.ZERO, TcpClient.FrameFormat.MAGIC_V2, maxMessageBytes);
         client = candidate;
         candidate.setDataReceivedListener(data -> signalListener.accept(data));
         candidate.setClosedListener(cause -> {

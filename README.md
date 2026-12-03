@@ -1,81 +1,95 @@
 # MineBackupPlugin
 
-MineBackupPlugin 是 MineBackup/FolderRewind 的 Spigot、Paper 服务端联动版本。插件不自行存储备份；它负责安全保存 Minecraft 世界、通过 KnotLink v2 请求 FolderRewind 执行备份，并在还原时把停服后的文件所有权交给独立 Sidecar。
-
-完整的安装、命令、配置和 Sidecar 流程见 [FolderRewind Minecraft 文档中的 MineBackupPlugin 说明](https://folderrewind.top/docs/guides/minecraft/minebackup-plugin)。
-
-## 支持范围
-
-- Minecraft `1.21.1`～`26.2`
-- Spigot、Paper 及保持 Bukkit/Spigot API 兼容的服务端
-- 一个 Java 21 字节码 JAR；Minecraft 26.2 服务端可在 Java 25 上运行同一 JAR
-- FolderRewind `1.16.0` 或更高版本
-
-KnotLink 不可用时插件仍会加载并自动重连，`/mb save` 仍可用；依赖 FolderRewind 的命令会返回通信错误。
+MineBackupPlugin 是 Spigot 和 Paper 的 MineBackup 联动插件。4.0.0 使用 Minecraft 联动 v3 协调世界保存、备份项目、还原和 Sidecar 重启。
 
 ## 安装
 
-1. 将 JAR 放入服务端 `plugins` 目录。
-2. 启动服务器，检查 `plugins/MineBackupPlugin/config.yml`。
-3. 确保 MineBackup 或者 FolderRewind、Minecraft 专用扩展和 KnotLink 正在同一台计算机运行。
-4. 执行 `/mb status` 检查连接和 Sidecar 状态。
+1. 下载与服务端匹配的依赖。可以使用提供 Minecraft 联动 v3 的一代 MineBackup 主程序，或使用二代 FolderRewind 和提供 v3 的 MineRewind 插件。将主世界目录配置为项目来源，并启用主程序联动。[MineBackup 发布页](https://github.com/Leafuke/MineBackup/releases) · [FolderRewind 下载页](https://folderrewind.top/download/) · [MineRewind 发布页](https://github.com/Leafuke/FolderRewind-Plugin-Minecraft/releases)
+2. 在世界所在的机器上运行主程序与本机 KnotLink 服务。插件使用回环端口 `6372` 接收信号、`6376` 发起查询。[KnotLink 服务发布页](https://github.com/KnotLink-Protocol/KnotLinkService/releases)
+3. 将 `MineBackupPlugin-4.0.0.jar` 放入 `plugins`，启动 Minecraft 服务端并检查 `plugins/MineBackupPlugin/config.yml`。插件验证服务器当前加载的主世界存储目录，再用它匹配项目。
+4. 执行 `/mb status` 检查联动。使用 `/mb status fix` 查看候选项目并固定服务器的目标。首次配置或固定项目失联时，仅提供候选项目和联动诊断。项目固定并验证后，有相应权限的调用者可以浏览备份目录和提交操作。
 
-语言配置位于 `config.yml`：
+旧版桌面端点可通过只读方式诊断。目录、备份、还原和云任务需要已验证的 v3 端点和相应能力。KnotLink 不可用时插件仍可运行，本地 `/mb save` 和 `/mb status` 可用。
+
+在线备份要求后端与服务端一起保证捕获期间的写入边界。当前通用 Bukkit 平台提供本地保存，但在收到需要严格冻结世界写入的步骤时会拒绝该次热备份。离线备份可在世界停止后通过主程序执行。
+
+### Minecraft 与 Java
+
+发布单个 Java 21 字节码 JAR，默认使用 Spigot 1.21.1 API 构建。目标服务端范围为 Minecraft 1.21.1 至 26.3。1.21.x 服务端使用 Java 21，26.x 使用 Java 25。逐版本的实际运行结果见[人工验收记录](docs/MANUAL-ACCEPTANCE.md)。
+
+## 命令与权限
+
+| 命令 | 作用 |
+| --- | --- |
+| `/mb help [主题]` | 显示有权使用的命令，可按主题筛选。单独输入 `/mb` 也可打开帮助。 |
+| `/mb status` | 显示联动、固定项目、操作与 Sidecar 状态。 |
+| `/mb status fix [<choice> [<scope>]]` | 列出候选项或固定本服务器的备份目标。 |
+| `/mb save` | 保存玩家及已加载的世界。 |
+| `/mb backup [备注]` | 请求备份当前世界。需要严格写冻结时按平台能力返回结果。 |
+| `/mb restore [备份引用]` | 还原选中版本，省略参数时使用最新版本。 |
+| `/mb confirm`、`/mb stop` | 提交或取消仍在倒计时中的还原。 |
+| `/mb list configs`、`/mb list folders <项目引用>` | 浏览已选后端的项目和来源。 |
+| `/mb list backups [current [页码]]` | 浏览当前世界的备份。 |
+| `/mb list backups <项目引用> <来源引用>` | 查询指定来源的备份列表。 |
+| `/mb target backup <项目引用> <来源引用> [备注]` | 为明确指定的来源创建备份。 |
+| `/mb checkout [分支名或 ID]` | 查看分支，或预览有能力的 FolderRewind 项目的分支切换。 |
+| `/mb cloud upload [备份引用]` | 浏览可上传版本，或上传已选定的精确备份。 |
+| `/mb cloud sync-history` | 合入当前项目的云历史元数据。 |
+| `/mb cloud status <后端域 UUID> <操作 UUID>` | 查询原云任务的回执。 |
+| `/mb auto start <分钟> [backup\|remind]` | 启动备份或提醒计划，默认 `backup`。 |
+| `/mb auto status`、`/mb auto stop` | 查看或停止当前计划。 |
+| `/mb reload` | 重新加载插件配置。 |
+
+带空格的文件夹、文件名和参数可以双引号包围。双引号与反斜杠可用 `\` 转义。分支和云命令取决于目标能力，分支切换在确认预览后提交。还原和分支切换都作用于当前世界。云服务和凭据在主程序内配置。
+
+命令采用 `minebackup.command.*` 前缀下的细粒度权限，默认 OP 可用。旧节点 `minebackup.command` 为 3.x 已有命令保留兼容授权，细粒度显式拒绝优先。新功能对应以下节点后缀。按实际授权查看 `/mb help`。
+
+| 功能 | 权限后缀 |
+| --- | --- |
+| 固定项目、浏览当前世界备份 | `status.fix`、`list.current` |
+| 分支切换 | `checkout` |
+| 云上传、同步历史、补查云回执 | `cloud.upload`、`cloud.sync-history`、`cloud.status` |
+| 提醒计划、查看自动化状态 | `auto.remind`、`auto.status` |
+
+查询云回执还需要对应任务的上传或历史同步权限，且限定为当前绑定的目标和后端域。
+
+## 配置
+
+全局设置位于 `plugins/MineBackupPlugin/config.yml`。4.0.0 继续读取 `config-version: 2`，缺少的新增键使用默认值。较早的 v1 文件会备份为 `config-v1-backup-时间.yml`，然后生成 v2 配置。编辑后用 `/mb reload` 应用。
 
 ```yaml
+general:
+  broadcast-operations: true
+
 localization:
   default-language: zh_cn
   follow-player-locale: true
+
+auto-backup:
+  mode: BACKUP
+  interval-minutes: 0
 ```
 
-控制台使用 `default-language`；启用 `follow-player-locale` 后，每名玩家会按自己的 Minecraft 客户端语言收到消息。目前完整提供 `zh_cn` 和 `en_us`，其他客户端语言回退到英文。修改后执行 `/mb reload` 即可生效。
+`broadcast-operations` 控制可选操作广播。控制台使用默认语言。启用 `follow-player-locale` 时按玩家客户端语言发送消息，提供 `zh_cn` 和 `en_us`。自动化间隔为零时关闭，`REMIND` 只提醒玩家，`BACKUP` 按计划提交备份请求。
 
-从 2.x 升级时，旧配置不会被猜测性迁移。插件会将其保存为 `config-v1-backup-时间.yml`，然后生成带有 `config-version: 2` 的新配置。
+## 还原与重启
 
-## 命令
-
-所有命令只使用权限 `minebackup.command`，默认仅 OP 拥有。
-
-| 命令 | 说明 |
-|---|---|
-| `/mb help` | 显示帮助 |
-| `/mb status` | 显示 KnotLink、当前操作、自动保存、调度和 Sidecar 状态 |
-| `/mb save` | 保存全部玩家及全部已加载世界 |
-| `/mb backup [comment]` | 备份当前世界 |
-| `/mb restore [backup-file]` | 使用指定文件或最新备份还原当前世界 |
-| `/mb confirm` | 立即提交倒计时中的还原 |
-| `/mb stop` | 取消尚未提交的还原倒计时 |
-| `/mb list configs` | 列出 FolderRewind 配置 |
-| `/mb list folders <config-id>` | 列出指定配置的文件夹 |
-| `/mb list backups <config-id> <folder>` | 列出备份文件 |
-| `/mb target backup <config-id> <folder> [comment]` | 备份非当前世界目标 |
-| `/mb auto start <minutes>` | 启动当前世界定时备份 |
-| `/mb auto stop` | 停止定时备份 |
-| `/mb reload` | 原子重载插件配置 |
-
-带空格的文件夹、文件名或注释可使用双引号，双引号和反斜杠可用 `\` 转义。3.0 不提供旧命令别名，也不允许任意目标还原；所有还原必须走当前世界操作门和 Sidecar。
-
-## 还原安全
-
-`dedicated-restore.mode` 默认为 `SIDECAR`。还原前插件会验证唯一启动脚本、保存全部世界并启动纯 JDK Sidecar；Sidecar 确认已经订阅 KnotLink 后，服务器才会踢出玩家并正常关闭。
-
-Sidecar 只有在父 JVM 已退出、所有已加载世界连续三次确认释放，并收到 FolderRewind 明确的成功、失败或取消终态后，才启动一次服务器脚本。断连、超时或未知结果会记录为 `UNCERTAIN` 并保持服务器离线。
-
-插件不会让已被踢出的玩家自动重连。还原终态成功后，Sidecar 只负责执行配置的启动脚本；玩家需要等待服务器启动完成后手动重新连接。
-
-不要同时启用面板或 wrapper 的“进程退出立即重启”，否则可能在 FolderRewind 写入世界时抢先启动。完整流程与故障恢复见 `docs/DEDICATED-RESTORE.md`。
+`dedicated-restore.mode` 默认为 `SIDECAR`。停服前插件预检脚本、完成保存并确认 Sidecar 就绪。Sidecar 等待父 JVM 退出和世界文件释放，后端确认结果可安全重开并授予许可后启动一次脚本。结果待核对时保持离线，按原操作回执诊断。脚本启动后，等服务器可以接受连接时由玩家手动重连。[专用服务端还原](docs/DEDICATED-RESTORE.md)
 
 ## 构建
 
 ```text
-./gradlew clean test build
+./gradlew clean build --no-daemon
 ```
 
-默认针对最低 Spigot API 构建。兼容性编译可使用：
+验证其他 Spigot API 时使用指定版本的 Java 运行 wrapper。编译出的插件类始终以 Java 21 为目标。
 
-```text
-./gradlew test -PspigotApiVersion=1.21.11-R0.1-SNAPSHOT
-./gradlew test -PspigotApiVersion=26.1.2-R0.1-SNAPSHOT
-```
+| Spigot API | Gradle 使用的 JDK |
+| --- | ---: |
+| `1.21.1-R0.1-SNAPSHOT`（默认） | 21 |
+| `1.21.11-R0.1-SNAPSHOT` | 21 |
+| `26.1.2-R0.1-SNAPSHOT` | 25 |
+| `26.2-R0.1-SNAPSHOT` | 25 |
+| `26.3-R0.1-SNAPSHOT` | 25 |
 
-架构说明见 `docs/ARCHITECTURE.md`，第三方来源见 `THIRD-PARTY-NOTICES.md`。
+使用 `-PspigotApiVersion=26.3-R0.1-SNAPSHOT` 选择对应行。Windows 使用 `gradlew.bat`。发布使用默认 API 构建的单个 JAR。[架构说明](docs/ARCHITECTURE.md) · [第三方来源](THIRD-PARTY-NOTICES.md)

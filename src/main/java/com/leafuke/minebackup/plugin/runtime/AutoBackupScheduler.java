@@ -8,19 +8,25 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 public final class AutoBackupScheduler implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
-    private final Supplier<CompletableFuture<Void>> trigger;
+    private final LongFunction<CompletableFuture<Void>> trigger;
     private final Clock clock;
 
     private int intervalMinutes;
     private Instant nextRun;
     private ScheduledFuture<?> future;
     private boolean closed;
+    private long generation;
 
     public AutoBackupScheduler(ScheduledExecutorService scheduler, Supplier<CompletableFuture<Void>> trigger) {
+        this(scheduler, trigger, Clock.systemUTC());
+    }
+
+    public AutoBackupScheduler(ScheduledExecutorService scheduler, LongFunction<CompletableFuture<Void>> trigger) {
         this(scheduler, trigger, Clock.systemUTC());
     }
 
@@ -28,6 +34,10 @@ public final class AutoBackupScheduler implements AutoCloseable {
             ScheduledExecutorService scheduler,
             Supplier<CompletableFuture<Void>> trigger,
             Clock clock) {
+        this(scheduler, ignored -> trigger.get(), clock);
+    }
+
+    private AutoBackupScheduler(ScheduledExecutorService scheduler, LongFunction<CompletableFuture<Void>> trigger, Clock clock) {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.trigger = Objects.requireNonNull(trigger, "trigger");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -40,11 +50,13 @@ public final class AutoBackupScheduler implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("Automatic backup scheduler is closed");
         }
+        generation++;
         intervalMinutes = minutes;
         scheduleNext();
     }
 
     public synchronized void stop() {
+        generation++;
         intervalMinutes = 0;
         nextRun = null;
         if (future != null) {
@@ -57,8 +69,13 @@ public final class AutoBackupScheduler implements AutoCloseable {
         return new Status(intervalMinutes > 0, intervalMinutes, Optional.ofNullable(nextRun));
     }
 
-    private void runOnce() {
+    public synchronized boolean current(long scheduledGeneration) {
+        return !closed && intervalMinutes > 0 && generation == scheduledGeneration;
+    }
+
+    private void runOnce(long scheduledGeneration) {
         synchronized (this) {
+            if (scheduledGeneration != generation) return;
             future = null;
             nextRun = null;
             if (closed || intervalMinutes == 0) {
@@ -67,13 +84,13 @@ public final class AutoBackupScheduler implements AutoCloseable {
         }
         CompletableFuture<Void> completion;
         try {
-            completion = trigger.get();
+            completion = trigger.apply(scheduledGeneration);
         } catch (Throwable exception) {
             completion = CompletableFuture.failedFuture(exception);
         }
         completion.whenComplete((ignored, error) -> {
             synchronized (AutoBackupScheduler.this) {
-                if (!closed && intervalMinutes > 0) {
+                if (!closed && intervalMinutes > 0 && scheduledGeneration == generation) {
                     scheduleNext();
                 }
             }
@@ -85,7 +102,8 @@ public final class AutoBackupScheduler implements AutoCloseable {
             future.cancel(false);
         }
         nextRun = clock.instant().plusSeconds(Math.multiplyExact(intervalMinutes, 60L));
-        future = scheduler.schedule(this::runOnce, intervalMinutes, TimeUnit.MINUTES);
+        long scheduledGeneration = generation;
+        future = scheduler.schedule(() -> runOnce(scheduledGeneration), intervalMinutes, TimeUnit.MINUTES);
     }
 
     @Override

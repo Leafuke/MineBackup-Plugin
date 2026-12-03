@@ -1,5 +1,6 @@
 package com.leafuke.minebackup.plugin.config;
 
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.IOException;
@@ -42,8 +43,12 @@ public final class ConfigStore {
         if (!Files.exists(configPath)) {
             writeDefault(configPath);
         } else {
-            YamlConfiguration probe = YamlConfiguration.loadConfiguration(configPath.toFile());
-            if (probe.getInt("config-version", -1) != PluginConfig.CURRENT_VERSION) {
+            YamlConfiguration probe = readYaml(configPath);
+            int version = probe.getInt("config-version", -1);
+            if (version > PluginConfig.CURRENT_VERSION) {
+                throw new IOException("Unsupported config-version " + version);
+            }
+            if (version != PluginConfig.CURRENT_VERSION) {
                 Path backup = nextBackupPath();
                 move(configPath, backup, false);
                 logger.warning("MineBackup configuration was reset to v2; previous file: " + backup);
@@ -56,7 +61,7 @@ public final class ConfigStore {
             }
         }
 
-        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(configPath.toFile());
+        YamlConfiguration yaml = readYaml(configPath);
         PluginConfig parsed = parse(yaml);
         current.set(parsed);
         return parsed;
@@ -71,13 +76,30 @@ public final class ConfigStore {
     }
 
     public synchronized PluginConfig setAutoBackupInterval(int minutes) throws IOException {
-        PluginConfig updated = current().withAutoBackupInterval(minutes);
+        return setAutoBackup(minutes, current().autoBackup().mode());
+    }
+
+    public synchronized PluginConfig setAutoBackup(int minutes, PluginConfig.AutoMode mode) throws IOException {
+        PluginConfig updated = current().withAutoBackup(new PluginConfig.AutoBackup(minutes, mode));
         Path target = dataDirectory.resolve(CONFIG_FILE);
-        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(target.toFile());
+        YamlConfiguration yaml = readYaml(target);
+        if (yaml.getInt("config-version", -1) != PluginConfig.CURRENT_VERSION)
+            throw new IOException("Cannot update a different config-version");
         yaml.set("auto-backup.interval-minutes", minutes);
+        yaml.set("auto-backup.mode", mode.name());
         writeAtomically(target, yaml.saveToString());
         current.set(updated);
         return updated;
+    }
+
+    private static YamlConfiguration readYaml(Path path) throws IOException {
+        var yaml = new YamlConfiguration();
+        try {
+            yaml.load(path.toFile());
+        } catch (InvalidConfigurationException malformed) {
+            throw new IOException("Invalid config.yml", malformed);
+        }
+        return yaml;
     }
 
     Path nextBackupPath() {
@@ -92,7 +114,8 @@ public final class ConfigStore {
     private PluginConfig parse(YamlConfiguration yaml) {
         return new PluginConfig(
                 PluginConfig.CURRENT_VERSION,
-                new PluginConfig.General(yaml.getBoolean("general.debug", false)),
+                new PluginConfig.General(yaml.getBoolean("general.debug", false),
+                        yaml.getBoolean("general.broadcast-operations", true)),
                 new PluginConfig.Localization(
                         yaml.getString("localization.default-language", "zh_cn"),
                         yaml.getBoolean("localization.follow-player-locale", true)),
@@ -105,11 +128,21 @@ public final class ConfigStore {
                         integer(yaml, "dedicated-restore.world-release-timeout-seconds", 8, 1, 120),
                         integer(yaml, "dedicated-restore.operation-timeout-seconds", 3_600, 30, 86_400)),
                 new PluginConfig.AutoBackup(integer(yaml, "auto-backup.interval-minutes", 0, 0,
-                        PluginConfig.MAX_AUTO_BACKUP_INTERVAL_MINUTES)),
+                        PluginConfig.MAX_AUTO_BACKUP_INTERVAL_MINUTES), autoMode(yaml)),
                 new PluginConfig.Logging(
                         yaml.getBoolean("logging.enabled", true),
                         integer(yaml, "logging.max-size-mib", 10, 1, 1_024),
                         integer(yaml, "logging.retained-files", 5, 1, 100)));
+    }
+
+    private PluginConfig.AutoMode autoMode(YamlConfiguration yaml) {
+        String value = yaml.getString("auto-backup.mode", "BACKUP");
+        try {
+            return PluginConfig.AutoMode.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException invalid) {
+            logger.warning("Unknown auto-backup.mode; using reminders until corrected");
+            return PluginConfig.AutoMode.REMIND;
+        }
     }
 
     private int integer(YamlConfiguration yaml, String key, int fallback, int minimum, int maximum) {
