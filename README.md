@@ -1,13 +1,13 @@
 # MineBackupPlugin
 
-MineBackupPlugin 是 Spigot 和 Paper 的 MineBackup 联动插件。4.0.0 使用 Minecraft 联动 v3 协调世界保存、备份项目、还原和 Sidecar 重启。
+MineBackupPlugin 是 Spigot 和 Paper 的 MineBackup 联动插件。4.0.1 使用 Minecraft 联动 v3 协调世界保存、备份项目、还原和 Sidecar 重启。
 
 ## 安装
 
 1. 下载与服务端匹配的依赖。可以使用提供 Minecraft 联动 v3 的一代 MineBackup 主程序，或使用二代 FolderRewind 和提供 v3 的 MineRewind 插件。将主世界目录配置为项目来源，并启用主程序联动。[MineBackup 发布页](https://github.com/Leafuke/MineBackup/releases) · [FolderRewind 下载页](https://folderrewind.top/download/) · [MineRewind 发布页](https://github.com/Leafuke/FolderRewind-Plugin-Minecraft/releases)
 2. 在世界所在的机器上运行主程序与本机 KnotLink 服务。插件使用回环端口 `6372` 接收信号、`6376` 发起查询。[KnotLink 服务发布页](https://github.com/KnotLink-Protocol/KnotLinkService/releases)
-3. 将 `MineBackupPlugin-4.0.0.jar` 放入 `plugins`，启动 Minecraft 服务端并检查 `plugins/MineBackupPlugin/config.yml`。插件验证服务器当前加载的主世界存储目录，再用它匹配项目。
-4. 执行 `/mb status` 检查联动。使用 `/mb status fix` 查看候选项目并固定服务器的目标。首次配置或固定项目失联时，仅提供候选项目和联动诊断。项目固定并验证后，有相应权限的调用者可以浏览备份目录和提交操作。
+3. 将 `MineBackupPlugin-4.0.1.jar` 放入 `plugins`，启动 Minecraft 服务端并检查 `plugins/MineBackupPlugin/config.yml`。插件验证服务器当前加载的主世界存储目录，再用它匹配项目。
+4. 执行 `/mb status` 检查联动。未固定项目时，插件跳过已确认离线的实例，自动绑定唯一匹配主世界的在线项目。多个项目匹配时，请管理员用 `/mb status fix` 选定目标。固定项目失联时保留原选择，可启动原备份软件、改选其他项目，或用 `/mb status ask` 解除固定并重新匹配。
 
 旧版桌面端点可通过只读方式诊断。目录、备份、还原和云任务需要已验证的 v3 端点和相应能力。KnotLink 不可用时插件仍可运行，本地 `/mb save` 和 `/mb status` 可用。
 
@@ -24,6 +24,7 @@ MineBackupPlugin 是 Spigot 和 Paper 的 MineBackup 联动插件。4.0.0 使用
 | `/mb help [主题]` | 显示有权使用的命令，可按主题筛选。单独输入 `/mb` 也可打开帮助。 |
 | `/mb status` | 显示联动、固定项目、操作与 Sidecar 状态。 |
 | `/mb status fix [<choice> [<scope>]]` | 列出候选项或固定本服务器的备份目标。 |
+| `/mb status ask` | 解除固定并重新匹配。存在多个匹配时等待管理员选择。 |
 | `/mb save` | 保存玩家及已加载的世界。 |
 | `/mb backup [备注]` | 请求备份当前世界。需要严格写冻结时按平台能力返回结果。 |
 | `/mb restore [备份引用]` | 还原选中版本，省略参数时使用最新版本。 |
@@ -46,16 +47,16 @@ MineBackupPlugin 是 Spigot 和 Paper 的 MineBackup 联动插件。4.0.0 使用
 
 | 功能 | 权限后缀 |
 | --- | --- |
-| 固定项目、浏览当前世界备份 | `status.fix`、`list.current` |
+| 固定或解除固定、浏览当前世界备份 | `status.fix`、`list.current` |
 | 分支切换 | `checkout` |
 | 云上传、同步历史、补查云回执 | `cloud.upload`、`cloud.sync-history`、`cloud.status` |
 | 提醒计划、查看自动化状态 | `auto.remind`、`auto.status` |
 
-查询云回执还需要对应任务的上传或历史同步权限，且限定为当前绑定的目标和后端域。
+有查询权限的玩家可点击云任务消息里的「查询任务」，悬停查看完整指令。控制台会显示可复制的查询命令。查询云回执还需要对应任务的上传或历史同步权限，且限定为当前绑定的目标和后端域。
 
 ## 配置
 
-全局设置位于 `plugins/MineBackupPlugin/config.yml`。4.0.0 继续读取 `config-version: 2`，缺少的新增键使用默认值。较早的 v1 文件会备份为 `config-v1-backup-时间.yml`，然后生成 v2 配置。编辑后用 `/mb reload` 应用。
+全局设置位于 `plugins/MineBackupPlugin/config.yml`。4.0.1 继续读取 `config-version: 2`，缺少的新增键使用默认值。较早的 v1 文件会备份为 `config-v1-backup-时间.yml`，然后生成 v2 配置。编辑后用 `/mb reload` 应用。
 
 ```yaml
 general:

@@ -16,6 +16,17 @@ class MessageCatalogTest {
     private static final Pattern FORMAT = Pattern.compile("%(?:\\d+\\$)?[a-zA-Z]");
 
     @Test
+    void cloudButtonLooksUpTheOriginalTaskWithoutResubmitting() {
+        var command = "/mb cloud status " + java.util.UUID.randomUUID() + " " + java.util.UUID.randomUUID();
+        var button = MessageService.queryButton("[Check task]", command);
+        assertEquals("[Check task]", button.getText());
+        assertEquals(net.md_5.bungee.api.chat.ClickEvent.Action.RUN_COMMAND, button.getClickEvent().getAction());
+        assertEquals(command, button.getClickEvent().getValue());
+        var hover = (net.md_5.bungee.api.chat.hover.content.Text) button.getHoverEvent().getContents().getFirst();
+        assertEquals(command, hover.getValue());
+    }
+
+    @Test
     void englishAndChineseCatalogsHaveIdenticalKeys() throws Exception {
         Map<String, String> english = load("en_us");
         Map<String, String> chinese = load("zh_cn");

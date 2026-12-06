@@ -265,20 +265,61 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
         if (b != null && link.binding() == b && b.id() != null
                 && (!requireWorld || b.choice().scope().equals("world"))
                 && b.choice().capabilities().contains(capability)) return true;
-        if (sender != null) messages.send(sender, "route_unavailable", capability, link.status().code());
+        if (sender != null) sendRouteProblem(sender);
         return false;
     }
 
-    public void backupCurrent(CommandSender sender, String comment) {
-        if (permitted(sender, CommandAccess.BACKUP)) currentBackup(sender, comment);
+    private String routeProblemKey() {
+        return link.binding() == null ? messages.linkKey(link.status().code()) : "command_feature_unavailable";
     }
 
-    private CompletableFuture<Void> currentBackup(CommandSender sender, String comment) {
-        Binding b = link.binding();
-        if (!canRoute(sender, b, "backup", true)) {
-            if (sender == null) announce(false, "auto_skipped", link.status().code());
+    public void sendRouteProblem(CommandSender sender) {
+        messages.send(sender, routeProblemKey());
+    }
+
+    private String projectStatus(CommandSender sender, InteropClient.Status status) {
+        String detail = status.detail().isBlank() ? "" : " · " + status.detail();
+        return messages.text(sender, "project_status", messages.text(sender, messages.linkKey(status.code())), detail);
+    }
+
+    public void backupCurrent(CommandSender sender, String comment) {
+        if (permitted(sender, CommandAccess.BACKUP)) currentBackup(sender, comment, 0);
+    }
+
+    private CompletableFuture<Void> currentBackup(CommandSender sender, String comment, long generation) {
+        if (operations.isBusy()) {
+            if (sender != null) messages.send(sender, "busy");
             return CompletableFuture.completedFuture(null);
         }
+        // A project can be added to an already-running backend without changing its discovery record.
+        var world = link.world();
+        return link.refresh()
+                .exceptionally(error -> new InteropClient.Status("unverified", "", List.of()))
+                .thenCompose(status -> {
+                    Binding selected = link.binding();
+                    return main(() -> {
+                        if (closed || stopping || link.world() != world
+                                || (sender == null ? !auto.current(generation) : !authorized(sender, CommandAccess.BACKUP))) {
+                            return CompletableFuture.<Void>completedFuture(null);
+                        }
+                        if (!"connected".equals(status.code()) || selected == null || selected != link.binding()) {
+                            String key = world == null ? "scope_unbound" : messages.linkKey(status.code());
+                            if ("connected".equals(status.code())) key = "link.stale_binding";
+                            return skipBackup(sender, key);
+                        }
+                        return submitCurrentBackup(sender, comment, selected);
+                    });
+                }).thenCompose(finished -> finished);
+    }
+
+    private CompletableFuture<Void> skipBackup(CommandSender sender, String reason) {
+        if (sender == null) announce(false, "auto_skipped", new Localized(reason));
+        else messages.send(sender, reason);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> submitCurrentBackup(CommandSender sender, String comment, Binding b) {
+        if (!canRoute(null, b, "backup", true)) return skipBackup(sender, routeProblemKey());
         Request r = begin(Type.CURRENT_BACKUP, "backup", b, b.choice().target(), comment(comment), sender, CommandAccess.BACKUP);
         if (r == null) return CompletableFuture.completedFuture(null);
         submit(r);
@@ -345,7 +386,7 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
         boundObservation(r);
         operations.transition(r.op.id(), Phase.WAITING_BACKEND);
         audit.operation(r.op, "submit", r.binding.endpoint().domain().toString());
-        if (r.cloud()) notice(r, false, "cloud_tracking", r.binding.endpoint().domain(), r.op.id());
+        if (r.cloud()) cloudNotice(r, r.kind.equals("cloudUpload") ? "cloud_upload_started" : "cloud_history_started");
         else notice(r, false, "v3_submitted", r.binding.choice().display(), r.op.id());
         link.submit(r.binding, r.op.id(), r.kind, r.op.target(), r.options, () -> main(() -> active == r
                 && !stopping && (r.sender == null || authorized(r.sender, r.permission))).get(3, TimeUnit.SECONDS))
@@ -502,7 +543,8 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
             Request r = active;
             if (r != null && r.op.id().equals(id) && r.binding == b) {
                 audit.operation(r.op, "receipt_missing", b.endpoint().domain().toString());
-                notice(r, false, "receipt_missing", id);
+                if (r.cloud()) cloudNotice(r, "cloud_pending");
+                else notice(r, false, "receipt_missing", id);
             }
         });
     }
@@ -640,7 +682,7 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
         if (!permitted(sender, CommandAccess.CLOUD_STATUS)) return;
         Binding b = link.binding();
         if (b == null || !b.endpoint().domain().equals(domain)) {
-            messages.send(sender, "minebackup.cloud.unknown", operation);
+            messages.send(sender, "minebackup.cloud.unknown");
             return;
         }
         link.observe(domain, operation).whenComplete((s, error) -> onMain(() -> {
@@ -649,16 +691,20 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
                     || !s.target().equals(b.choice().target())
                     || !Set.of("cloudUpload", "cloudHistoryPull").contains(s.kind())
                     || !authorized(sender, s.kind().equals("cloudUpload") ? CommandAccess.CLOUD_UPLOAD : CommandAccess.CLOUD_HISTORY)) {
-                messages.send(sender, "minebackup.cloud.unknown", operation);
+                messages.send(sender, "minebackup.cloud.unknown");
                 return;
             }
             try {
                 String status = s.result() == null ? s.state() : string(s.result(), "outcome");
                 messages.send(sender, "minebackup.cloud.completion", b.choice().label(),
                         messages.text(sender, "minebackup.cloud.outcome." + status));
-                if (s.result() != null) ServerReceipt.read(s, object()).describe(messages, sender);
+                if (s.result() != null) {
+                    var receipt = ServerReceipt.read(s, object());
+                    receipt.describe(messages, sender);
+                    if (receipt.outcome() == Outcome.FAILED) messages.send(sender, "minebackup.cloud.operation_failed");
+                }
             } catch (IOException | RuntimeException invalid) {
-                messages.send(sender, "minebackup.cloud.unknown", operation);
+                messages.send(sender, "minebackup.cloud.unknown");
             }
         }));
     }
@@ -680,7 +726,7 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
                     if (!authorized(sender, CommandAccess.STATUS_FIX) || link.world() != world) return;
 
                     if (error != null) messages.send(sender, "request_failed", reason(error));
-                    else messages.send(sender, "project_status", status.code(), status.detail());
+                    else sender.sendMessage(projectStatus(sender, status));
                 }));
     }
 
@@ -695,7 +741,7 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
             announce(false, "auto_reminder");
             return CompletableFuture.completedFuture(null);
         }
-        return currentBackup(null, "");
+        return currentBackup(null, "", generation);
     }
 
     public void startAutoBackup(CommandSender sender, int minutes, boolean remind) {
@@ -768,7 +814,7 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
         lines.add(messages.text(sender, "status_title"));
         lines.add(messages.text(sender, "status_version", plugin.getDescription().getVersion()));
         var info = link.status();
-        lines.add(messages.text(sender, "project_status", info.code(), info.detail()));
+        lines.add(projectStatus(sender, info));
         var pinned = link.preference();
         lines.add(messages.text(sender, "fixed_source", pinned.fixed() ? pinned.pinnedLabel() : messages.text(sender, "state_none")));
         var operation = operations.active();
@@ -793,9 +839,30 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
         active = null;
         if (r.frozenStep != null) saves.unfreeze(r.frozenStep);
         audit.operation(r.op, outcome.name(), detail);
-        if (!r.kind.equals("save") || outcome != Outcome.SUCCESS)
-            notice(r, false, "v3_result", msgOutcome(outcome), detail.isEmpty() ? r.op.id() : detail);
+        if (r.cloud()) {
+            if (outcome == Outcome.UNCERTAIN) cloudNotice(r, "cloud_pending");
+            else {
+                notice(r, false, "minebackup.cloud.completion", r.binding.choice().label(), msgOutcome(outcome));
+                if (outcome == Outcome.FAILED) {
+                    notice(r, false, messages.hasLinkMessage(detail) ? messages.linkKey(detail)
+                            : "minebackup.cloud.operation_failed");
+                }
+            }
+        } else if (!r.kind.equals("save") || outcome != Outcome.SUCCESS) {
+            Object info = detail.isEmpty() ? r.op.id() : detail;
+            if (outcome != Outcome.SUCCESS && messages.hasLinkMessage(detail)) {
+                info = new Localized(messages.linkKey(detail));
+            }
+            notice(r, false, "v3_result", msgOutcome(outcome), info);
+        }
         r.finished.complete(null);
+    }
+
+    private void cloudNotice(Request request, String key) {
+        CommandSender sender = request.sender;
+        if (sender == null || !authorized(sender, request.permission)) return;
+        messages.cloudTask(sender, messages.text(sender, key, request.binding.choice().label()),
+                request.binding.endpoint().domain(), request.op.id(), authorized(sender, CommandAccess.CLOUD_STATUS));
     }
 
     private record Localized(String key) {}
@@ -823,8 +890,11 @@ public final class PluginRuntime implements Listener, InteropClient.Listener, Au
     }
 
     private void announce(boolean required, String key, Object... args) {
-        if (required || config.general().broadcastOperations()) platform.broadcast(sender -> messages.text(sender, key, args));
-        else messages.send(Bukkit.getConsoleSender(), key, args);
+        if (required || config.general().broadcastOperations()) platform.broadcast(sender -> render(sender, key, args));
+        else {
+            CommandSender console = Bukkit.getConsoleSender();
+            console.sendMessage(render(console, key, args));
+        }
     }
 
     private static String reason(Throwable error) {

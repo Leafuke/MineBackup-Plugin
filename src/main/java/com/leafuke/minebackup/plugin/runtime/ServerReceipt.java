@@ -79,7 +79,6 @@ record ServerReceipt(Outcome outcome, String detail, JsonObject cloud) {
             for (String key : new String[]{"duplicates", "unmatched"})
                 if (cloud.has(key)) messages.send(sender, "minebackup.cloud." + key, cloud.get(key).getAsInt());
         }
-        if (cloud.has("code")) messages.send(sender, "request_failed", string(cloud, "code"));
     }
 
     private String publication(MessageService messages, CommandSender sender, String field) throws IOException {

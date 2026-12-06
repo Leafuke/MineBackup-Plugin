@@ -3,6 +3,11 @@ package com.leafuke.minebackup.plugin.message;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.leafuke.minebackup.plugin.config.PluginConfig;
+import net.md_5.bungee.api.ChatColor;
+import net.md_5.bungee.api.chat.ClickEvent;
+import net.md_5.bungee.api.chat.HoverEvent;
+import net.md_5.bungee.api.chat.TextComponent;
+import net.md_5.bungee.api.chat.hover.content.Text;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -14,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 public final class MessageService {
     private static final String FALLBACK_LANGUAGE = "en_us";
@@ -34,6 +40,37 @@ public final class MessageService {
 
     public void send(CommandSender sender, String key, Object... arguments) {
         sender.sendMessage(text(sender, key, arguments));
+    }
+
+    public String linkKey(String code) {
+        return hasLinkMessage(code) ? "link." + code : "link.unverified";
+    }
+
+    public boolean hasLinkMessage(String code) {
+        return languages.get(FALLBACK_LANGUAGE).containsKey("link." + code);
+    }
+
+    public void cloudTask(CommandSender sender, String message, UUID domain, UUID operation, boolean canQuery) {
+        if (!canQuery) {
+            sender.sendMessage(message);
+            return;
+        }
+        String command = "/mb cloud status " + domain + " " + operation;
+        if (sender instanceof Player player) {
+            player.spigot().sendMessage(TextComponent.fromLegacy(message + "  "),
+                    queryButton(text(sender, "minebackup.cloud.status"), command));
+        } else {
+            sender.sendMessage(message + "  " + command);
+        }
+    }
+
+    static TextComponent queryButton(String label, String command) {
+        TextComponent button = new TextComponent(label);
+        button.setColor(ChatColor.AQUA);
+        button.setUnderlined(true);
+        button.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, command));
+        button.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(command)));
+        return button;
     }
 
     public String text(CommandSender sender, String key, Object... arguments) {

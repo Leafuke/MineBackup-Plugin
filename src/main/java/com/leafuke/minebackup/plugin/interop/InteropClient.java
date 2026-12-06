@@ -251,8 +251,8 @@ public final class InteropClient implements AutoCloseable {
     public Binding binding() {
         Binding current = binding;
         Preference saved = preference;
-        return handoff || handoffPending || !routeVerified || current == null || !saved.fixed()
-                || !saved.pinned().equals(current.choice().key()) ? null : current;
+        if (handoff || handoffPending || !routeVerified || current == null || current.world() != world) return null;
+        return saved.fixed() && !saved.pinned().equals(current.choice().key()) ? null : current;
     }
 
     public record CapabilitySnapshot(Choice choice, boolean bound, long generation, String detail) {}
@@ -398,7 +398,7 @@ public final class InteropClient implements AutoCloseable {
         var candidates = new ArrayList<Choice>();
         var inventory = InteropFiles.scan(endpoints);
         var routes = inventory.endpoints();
-        String problem = "offline", detail = "";
+        String problem = routes.isEmpty() ? "offline" : "backend_offline", detail = "";
         boolean unverified = inventory.incomplete();
         if (unverified) problem = "unverified";
         var legacyProjects = new HashMap<String, String>();
@@ -406,7 +406,8 @@ public final class InteropClient implements AutoCloseable {
         for (Endpoint endpoint : routes) {
             int first = candidates.size();
             try {
-                var hello = hello(endpoint);
+                var hello = helloIfOnline(endpoint);
+                if (hello == null) continue;
                 if (!verifiedDomains.add(endpoint.domain()))
                     throw new Rejection("duplicate_domain");
                 String ready = string(hello, "minecraftInterop");
@@ -448,7 +449,7 @@ public final class InteropClient implements AutoCloseable {
                 if (matches.getAsJsonArray("targets").isEmpty())
                     candidates.add(
                             new Choice(endpoint, "", "none", endpoint.label(), Set.copyOf(caps), version));
-                if (problem.equals("offline")) {
+                if (!unverified && problem.equals("backend_offline")) {
                     problem = "target_not_found";
                     detail = endpoint.display();
                 }
@@ -494,23 +495,11 @@ public final class InteropClient implements AutoCloseable {
         if (editing && (handoff || handoffPending || operationBusy.getAsBoolean() || watching(origin)))
             return new Status("busy", "", candidates);
 
-        if (restartProof == null && (action == Selection.ASK || !saved.fixed() && !editing)) {
-            // Keep the server unbound until an administrator positively fixes one verified target.
-            if (!releaseRoute(origin)) return new Status("busy", "", candidates);
-            synchronized (this) {
-                if (world != origin || closed) throw new Rejection("stale_binding");
-                handoffPending = false;
-            }
-            if (action == Selection.ASK) {
-                if (!allowed(authorized)) return new Status("permission_denied", "", List.of());
-                savePreference(origin, new Preference(saved.last(), saved.label(), "", "", ""));
-            }
-            recover();
-            if (!candidates.isEmpty() && !inventory.incomplete())
-                return routeStatus(origin, "target_selection_required", "", candidates);
-            return routeStatus(origin, problem, detail, candidates);
+        if (action == Selection.ASK) {
+            saved = new Preference(saved.last(), saved.label(), "", "", "");
         }
 
+        boolean fixing = action == Selection.FIX;
         Choice chosen;
         if (restartProof != null) {
             var matches = candidates.stream().filter(restartProof::matches).toList();
@@ -518,20 +507,37 @@ public final class InteropClient implements AutoCloseable {
                 return routeStatus(origin, "recovery_required", "", candidates);
             }
             chosen = matches.getFirst();
+        } else if (!fixing && !saved.fixed()) {
+            if (inventory.incomplete() || candidates.size() != 1) {
+                if (!inventory.incomplete() && candidates.size() > 1) {
+                    problem = "target_selection_required";
+                    detail = "";
+                }
+                if (!releaseRoute(origin)) return routeStatus(origin, "busy", "", candidates);
+                if (editing && !allowed(authorized)) return new Status("permission_denied", "", List.of());
+                synchronized (this) {
+                    if (world != origin || closed) throw new Rejection("stale_binding");
+                    if (action == Selection.ASK) savePreference(origin, saved);
+                    handoffPending = false;
+                }
+                recover();
+                return routeStatus(origin, problem, detail, candidates);
+            }
+            chosen = candidates.getFirst();
         } else {
-            String wanted = editing ? key : saved.pinned();
-            String expectedScope = editing ? scope : saved.pinnedScope();
+            String wanted = fixing ? key : saved.pinned();
+            String expectedScope = fixing ? scope : saved.pinnedScope();
             var matches = candidates.stream().filter(candidate -> candidate.key().equals(wanted)
                     && (expectedScope.isEmpty() || candidate.scope().equals(expectedScope))).toList();
-            if (matches.size() != 1 || editing && inventory.incomplete()) {
-                if (editing) return new Status(inventory.incomplete() ? problem : "stale_ref", detail, candidates);
+            if (matches.size() != 1 || fixing && inventory.incomplete()) {
+                if (fixing) return new Status(inventory.incomplete() ? problem : "stale_ref", detail, candidates);
                 synchronized (this) {
                     if (world != origin || closed) throw new Rejection("stale_binding");
                     routeVerified = false;
                 }
                 recover();
-                if (candidates.isEmpty() && Set.of("offline", "backend_offline", "relay_unreachable",
-                        "response_timeout", "protocol_mismatch", "upgrade_plugin").contains(problem))
+                if (inventory.incomplete() || Set.of("relay_unreachable", "response_timeout",
+                        "protocol_mismatch", "upgrade_plugin").contains(problem))
                     return routeStatus(origin, problem, detail, candidates);
                 return routeStatus(origin, "preferred_unavailable",
                         saved.pinnedLabel().isBlank() ? wanted : saved.pinnedLabel(), candidates);
@@ -546,9 +552,9 @@ public final class InteropClient implements AutoCloseable {
                     != chosen.capabilities().contains("folderCopy"));
         if (releasing != null || differentTarget) {
             if (editing && !allowed(authorized)) return new Status("permission_denied", "", List.of());
-            if (!releaseRoute(origin)) return new Status("busy", "", candidates);
+            if (!releaseRoute(origin)) return routeStatus(origin, "busy", "", candidates);
         }
-        Preference nextPreference = saved.remember(chosen, editing);
+        Preference nextPreference = saved.remember(chosen, fixing);
         boolean sameRoute = old != null && old == binding && old.world() == origin
                 && !differentTarget && old.endpoint().sameProcess(chosen.endpoint()) && restartProof == null;
         if (sameRoute && signalConnected()) {
@@ -592,8 +598,10 @@ public final class InteropClient implements AutoCloseable {
             if (editing && !allowed(authorized)) return new Status("permission_denied", "", List.of());
             synchronized (this) {
                 if (world != origin || closed) throw new Rejection("stale_binding");
-                if (restartProof != null) restartProof.confirm(bound);
-                if (restartProof == null && !saved.equals(nextPreference)) savePreference(origin, nextPreference);
+                if (restartProof != null && !restartProof.confirm(bound)) throw new Rejection("recovery_required");
+                if (restartProof == null && (action == Selection.ASK || !saved.equals(nextPreference))) {
+                    savePreference(origin, nextPreference);
+                }
                 handoffPending = restartProof != null;
                 routeVerified = restartProof == null;
                 detachSignal();
@@ -651,6 +659,27 @@ public final class InteropClient implements AutoCloseable {
         } catch (Exception e) {
             return "unverified";
         }
+    }
+
+    // Only the relay's explicit offline reply excludes a descriptor. Timeouts and bad identities
+    // leave discovery incomplete, so a partial result cannot determine the server's only project.
+    private JsonObject helloIfOnline(Endpoint endpoint) throws Exception {
+        try {
+            return hello(endpoint);
+        } catch (Rejection rejected) {
+            if ("backend_offline".equals(rejected.code())) return null;
+            throw rejected;
+        }
+    }
+
+    private Endpoint onlineEndpoint(List<Endpoint> records, UUID domain) throws Exception {
+        Endpoint found = null;
+        for (Endpoint endpoint : records) {
+            if (!domain.equals(endpoint.domain()) || helloIfOnline(endpoint) == null) continue;
+            if (found != null) throw new Rejection("duplicate_domain");
+            found = endpoint;
+        }
+        return found;
     }
 
     private JsonObject hello(Endpoint endpoint) throws Exception {
@@ -763,9 +792,15 @@ public final class InteropClient implements AutoCloseable {
             binding = null;
             detachSignal();
         }
-        // Keep the old identity until its idempotent leave is acknowledged.
-        if (old.id() != null)
-            transport.call(old.endpoint().instance(), "leave", object("sessionId", origin.session(), "bindingId", old.id()), 5000);
+        // An idle route with no responder can be retired. An ambiguous leave must be retried.
+        if (old.id() != null) {
+            try {
+                transport.call(old.endpoint().instance(), "leave",
+                        object("sessionId", origin.session(), "bindingId", old.id()), 5000);
+            } catch (Rejection rejected) {
+                if (!"backend_offline".equals(rejected.code())) throw rejected;
+            }
+        }
         synchronized (this) {
             if (world != origin) throw new Rejection("stale_binding");
             if (releasing == old) releasing = null;
@@ -823,17 +858,10 @@ public final class InteropClient implements AutoCloseable {
         return async(
                 queries,
                 () -> {
-                    var endpointsForDomain =
-                            InteropFiles.endpoints(endpoints).stream()
-                                    .filter(e -> e.domain().equals(domain))
-                                    .toList();
-                    if (endpointsForDomain.size() != 1)
-                        throw new Rejection(
-                                endpointsForDomain.isEmpty()
-                                        ? "backend_offline"
-                                        : "target_ambiguous");
-                    var endpoint = endpointsForDomain.getFirst();
-                    hello(endpoint);
+                    var records = InteropFiles.scan(endpoints);
+                    if (records.incomplete()) throw new Rejection("unverified");
+                    var endpoint = onlineEndpoint(records.endpoints(), domain);
+                    if (endpoint == null) throw new Rejection("backend_offline");
                     var result =
                             InteropSnapshot.parse(
                                     transport.call(
@@ -1165,7 +1193,9 @@ public final class InteropClient implements AutoCloseable {
     private void recover() throws Exception {
         Path dir = state.resolve("pending");
         if (!Files.isDirectory(dir)) return;
-        var endpointsByDomain = InteropFiles.endpoints(endpoints);
+        var inventory = InteropFiles.scan(endpoints);
+        if (inventory.incomplete()) return;
+        var owners = new HashMap<UUID, Endpoint>();
         try (var files = Files.newDirectoryStream(dir, "*.json")) {
             for (Path path : files) {
                 var r = InteropFiles.readObject(path);
@@ -1190,22 +1220,17 @@ public final class InteropClient implements AutoCloseable {
                                     .isPresent()) continue;
                 }
                 String product = string(r, "product");
-                var matches =
-                        endpointsByDomain.stream()
-                                .filter(
-                                        e ->
-                                                e.domain().equals(domain)
-                                                        && e.product().equals(product))
-                                .toList();
-                if (matches.size() != 1) continue;
-                var e = matches.getFirst();
+                if (!owners.containsKey(domain)) {
+                    owners.put(domain, onlineEndpoint(inventory.endpoints(), domain));
+                }
+                var e = owners.get(domain);
+                if (e == null || !product.equals(e.product())) continue;
                 var existing = watches.get(id);
                 if (existing != null && existing.endpoint.sameProcess(e) && matchesPointer(existing, r)) {
                     if (existing.detached) existing.next = 0;
                     existing.detached = false;
                     continue;
                 }
-                hello(e);
                 var recovered =
                         new Watch(
                                 e,
@@ -1243,7 +1268,7 @@ public final class InteropClient implements AutoCloseable {
         }
         if (world != null
                 && !handoff
-                && (!signalConnected() || binding() == null)
+                && (!signalConnected() || binding() == null || "busy".equals(status.code()))
                 && System.nanoTime() >= retryAt) {
             retryAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(retrySeconds);
             retrySeconds = Math.min(30, retrySeconds * 2);

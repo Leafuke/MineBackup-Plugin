@@ -9,9 +9,10 @@ import java.nio.file.*;
 import java.util.Optional;
 import java.util.UUID;
 
-record HandoffProof(Path dir, UUID id, UUID domain, String targetRef) {
+record HandoffProof(Path dir, UUID id, String product, UUID domain, String targetRef) {
     boolean matches(InteropClient.Choice choice) {
-        return domain.equals(choice.endpoint().domain()) && targetRef.equals(choice.target());
+        return product.equals(choice.endpoint().product()) && domain.equals(choice.endpoint().domain())
+                && targetRef.equals(choice.target());
     }
 
     static Optional<HandoffProof> find(Path restart, Path world, InteropClient.Choice target) throws IOException {
@@ -44,7 +45,7 @@ record HandoffProof(Path dir, UUID id, UUID domain, String targetRef) {
                             || "failed".equals(string(result, "outcome"))) continue;
                 }
                 if (found != null) throw new Rejection("target_unverified");
-                found = new HandoffProof(dir, id, uuid(h, "domainId"), string(h, "targetRef"));
+                found = new HandoffProof(dir, id, string(h, "product"), uuid(h, "domainId"), string(h, "targetRef"));
             }
         }
         return Optional.ofNullable(found);

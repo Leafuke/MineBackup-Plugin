@@ -233,9 +233,18 @@ public final class DedicatedRestoreSidecar {
                             && endpoint.product().equals(handoff.product())
                             && !endpoint.instance().equals(previous)
                             && !endpoint.instance().equals(handoff.instance())).toList();
-            if (candidates.size() != 1) return null;
-            UUID next = candidates.getFirst().instance();
-            confirmEndpoint(handoff, next, budget(deadline));
+            UUID next = null;
+            for (var candidate : candidates) {
+                try {
+                    confirmEndpoint(handoff, candidate.instance(), budget(deadline));
+                } catch (Rejection rejected) {
+                    if ("backend_offline".equals(rejected.code())) continue;
+                    throw rejected;
+                }
+                if (next != null) return null;
+                next = candidate.instance();
+            }
+            if (next == null) return null;
             // Check that the successor really owns the same persisted operation before following it.
             verifiedSnapshot(handoff, get(handoff, next, budget(deadline)));
             return next;

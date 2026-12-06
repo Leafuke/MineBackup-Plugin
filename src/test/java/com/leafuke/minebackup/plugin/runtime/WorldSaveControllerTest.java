@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -49,6 +50,24 @@ class WorldSaveControllerTest {
 
         assertThrows(Exception.class, () -> controller.saveAndFreeze(UUID.randomUUID()).get());
         assertTrue(access.worlds.stream().allMatch(world -> world.autoSave));
+    }
+
+    @Test
+    void unsupportedStrictFreezeFailsBeforeChangingWorldStateAndAllowsLocalSaves() throws Exception {
+        FakeAccess access = new FakeAccess();
+        FakeWorld world = new FakeWorld("world", true);
+        access.worlds.add(world);
+        try (var controller = new WorldSaveController(access, scheduler, Duration.ofSeconds(30))) {
+            var result = controller.prepareHotSave(UUID.randomUUID(),
+                    System.nanoTime() + Duration.ofSeconds(5).toNanos(), () -> true).get();
+            assertEquals("failed", result.outcome());
+            assertFalse(controller.status().frozen());
+            assertFalse(world.wasPausedDuringSave);
+            assertTrue(world.autoSave);
+            controller.saveOnly().get();
+            assertTrue(world.wasPausedDuringSave);
+            assertTrue(world.autoSave);
+        }
     }
 
     @Test

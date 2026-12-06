@@ -19,6 +19,7 @@ public final class MineBackupCommand implements TabExecutor {
     static final List<Help> HELP = List.of(
             new Help(STATUS, "status", "command_help_status"),
             new Help(STATUS_FIX, "status fix", "command_help_status_fix"),
+            new Help(STATUS_FIX, "status ask", "command_help_status_ask"),
             new Help(SAVE, "save", "help_save"),
             new Help(BACKUP, "backup", "help_backup"),
             new Help(RESTORE, "restore", "command_help_restore"),
@@ -93,7 +94,11 @@ public final class MineBackupCommand implements TabExecutor {
 
     private void status(CommandSender sender, List<String> tokens) {
         if (tokens.size() == 1) {
-            invoke(sender, STATUS, () -> catalogs.status(sender));
+            invoke(sender, STATUS, () -> catalogs.status(sender, false));
+            return;
+        }
+        if (tokens.get(1).equalsIgnoreCase("ask")) {
+            sized(sender, tokens, STATUS_FIX, 2, "/mb status ask", () -> runtime.fixProject(sender, ""));
             return;
         }
         if (!tokens.get(1).equalsIgnoreCase("fix")) {
@@ -102,7 +107,7 @@ public final class MineBackupCommand implements TabExecutor {
         }
         invoke(sender, STATUS_FIX, () -> {
             if (tokens.size() == 2) {
-                catalogs.projectChoices(sender, 1);
+                catalogs.status(sender, true);
                 return;
             }
             if (tokens.size() > 4) throw input("usage", "/mb status fix <choice> [scope]");
@@ -160,8 +165,11 @@ public final class MineBackupCommand implements TabExecutor {
             case "upload" -> invoke(sender, CLOUD_UPLOAD, () -> catalogs.upload(sender, join(tokens, 2, 2048)));
             case "sync-history" -> sized(sender, tokens, CLOUD_HISTORY, 2, "/mb cloud sync-history",
                     () -> catalogs.cloudHistory(sender));
-            case "status" -> sized(sender, tokens, CLOUD_STATUS, 4, "/mb cloud status <domain-uuid> <operation-uuid>",
-                    () -> catalogs.cloudStatus(sender, uuid(tokens.get(2)), uuid(tokens.get(3))));
+            case "status" -> invoke(sender, CLOUD_STATUS, () -> {
+                if (tokens.size() == 2) runtime.messages().send(sender, "cloud_status_usage");
+                else if (tokens.size() == 4) catalogs.cloudStatus(sender, uuid(tokens.get(2)), uuid(tokens.get(3)));
+                else throw input("usage", "/mb cloud status <domain-uuid> <operation-uuid>");
+            });
             default -> help(sender, "cloud");
         }
     }

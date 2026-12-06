@@ -51,12 +51,22 @@ final class CatalogCommands {
         }
     }
 
-    void status(CommandSender sender) {
-        runtime.status(sender).forEach(sender::sendMessage);
-        if (STATUS_FIX.allowed(sender)) projectChoices(sender, 1);
+    void status(CommandSender sender, boolean projectsOnly) {
+        var client = runtime.link();
+        var world = client.world();
+        var access = projectsOnly ? STATUS_FIX : STATUS;
+        client.refresh().whenComplete((status, error) -> runtime.onMain(() -> {
+            if (client.world() != world || !CommandAccess.isCurrent(sender) || !access.allowed(sender)) return;
+            if (error != null) {
+                runtime.messages().send(sender, "link.unverified");
+                return;
+            }
+            if (!projectsOnly) runtime.status(sender).forEach(sender::sendMessage);
+            if (STATUS_FIX.allowed(sender)) projectChoices(sender, 1);
+        }));
     }
 
-    void projectChoices(CommandSender sender, int requested) {
+    private void projectChoices(CommandSender sender, int requested) {
         Origin origin = menus.origin();
         Menu menu = menus.open(sender, origin, STATUS_FIX);
         var preference = origin.client().preference();
@@ -262,8 +272,12 @@ final class CatalogCommands {
 
     void cloudStatus(CommandSender sender, UUID domain, UUID operation) {
         Origin origin = menus.origin();
-        if (!origin.bound() || !origin.binding().endpoint().domain().equals(domain)) {
-            runtime.messages().send(sender, "command_route_unavailable");
+        if (!origin.bound()) {
+            runtime.sendRouteProblem(sender);
+            return;
+        }
+        if (!origin.binding().endpoint().domain().equals(domain)) {
+            runtime.messages().send(sender, "minebackup.cloud.unknown");
             return;
         }
         runtime.observe(sender, domain, operation);
@@ -436,7 +450,7 @@ final class CatalogCommands {
     private Menu open(CommandSender sender, CommandAccess access, boolean requireWorldBinding) {
         Origin origin = menus.origin();
         if (origin.binding() == null || requireWorldBinding && !origin.bound()) {
-            runtime.messages().send(sender, "command_route_unavailable");
+            runtime.sendRouteProblem(sender);
             return null;
         }
         return menus.open(sender, origin, access);
